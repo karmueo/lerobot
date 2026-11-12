@@ -38,11 +38,24 @@ from lerobot.utils.sample_weighting import SampleWeightingConfig
 
 from . import parser
 from .default import DatasetConfig, EvalConfig, JobConfig, PeftConfig, TrackioConfig
-from .deploy_test import DeployTestConfig
 from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
 
 TRAIN_CONFIG_NAME = "train_config.json"
+
+
+def _migrate_legacy_deploy_test_section(config: dict[str, Any]) -> dict[str, Any] | None:
+    """移除旧检查点中的部署回放配置；缺少该字段时无需迁移。"""
+    if "deploy_test" not in config:
+        return None
+
+    migrated_config = dict(config)
+    migrated_config.pop("deploy_test")
+    logging.warning(
+        f"Loaded a {TRAIN_CONFIG_NAME} with a legacy `deploy_test` section; "
+        "deployment replay during training has been removed, so this section is ignored."
+    )
+    return migrated_config
 
 
 class CheckpointFormat(str, Enum):
@@ -169,8 +182,6 @@ class TrainPipelineConfig(HubMixin):
     eval_steps: int = 0
     # 固定验证噪声，同时隔离验证前后的训练随机状态；None 保持原有随机行为。
     eval_seed: int | None = None
-    # 独立于留出集损失验证，以固定的实机观测衡量预测 TCP 是否接近目标。
-    deploy_test: DeployTestConfig = field(default_factory=DeployTestConfig)
     # 使用 EMA 参数计算用于选择最佳检查点的验证损失。
     eval_use_ema: bool = False
     # Cap on total eval samples, split uniformly across tasks (0 = use all held-out data).
@@ -315,8 +326,6 @@ class TrainPipelineConfig(HubMixin):
             )
 
         active_cfg = self.trainable_config
-
-        self.deploy_test.validate_policy(self.policy, is_sharded=self.parallelism.is_sharded)
 
         # `--peft.*` and `--policy.use_peft=true` both request PEFT training: normalize them so that
         # `make_policy` and the training loop see the same thing.
@@ -520,13 +529,16 @@ class TrainPipelineConfig(HubMixin):
                 )
 
         cli_args = kwargs.pop("cli_args", [])
-        # Legacy migrations (RA-BC fields, pre-Trackio `wandb` section) only apply to framework-saved
-        # checkpoints (always JSON). Hand-written YAML/TOML configs are expected to use the current schema.
+        # 仅为框架保存的 JSON 检查点迁移旧配置；手写 YAML/TOML 仍须符合当前格式。
         if config_file is not None and config_file.endswith(".json"):
             with open(config_file) as f:
                 config = json.load(f)
             migrated = False
-            for migrate in (_migrate_legacy_rabc_fields, _migrate_legacy_wandb_section):
+            for migrate in (
+                _migrate_legacy_rabc_fields,
+                _migrate_legacy_wandb_section,
+                _migrate_legacy_deploy_test_section,
+            ):
                 migrated_config = migrate(config)
                 if migrated_config is not None:
                     config, migrated = migrated_config, True

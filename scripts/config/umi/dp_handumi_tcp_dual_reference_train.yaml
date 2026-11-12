@@ -84,15 +84,6 @@ steps: 19466
 eval_steps: 500
 # 固定验证时的随机噪声，各数据并行进程按其序号偏移种子。
 eval_seed: 1000
-# 用固定实机双帧观测评估预测 TCP 到目标的距离，独立于验证损失及 best 选择。
-deploy_test:
-  # 默认开启，同时评估普通权重及 EMA 权重；训练前需准备下方的实机记录。
-  enable: true
-  # 相对仓库根目录；执行目录包含 target.txt、manifest.json 和 inference_inputs。
-  # 记录必须使用 episode_start_tcp，包含按 t-1、t 排序的两帧图像和两行七维 states。
-  test_data: outputs/deploy/rm75b
-  # 每隔此训练步数评估全部观测，最后一步额外评估一次；距离单位为米。
-  test_steps: 1000
 # 对训练中的策略权重做指数移动平均。
 ema:
   # 随训练推进逐步增大 EMA 衰减系数。

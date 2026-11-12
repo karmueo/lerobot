@@ -184,7 +184,7 @@ def test_yaml_gpu_selection(
 
 
 def test_dual_reference_config() -> None:
-    """双参考系实验保留基准训练配方，并默认开启实机观测回放。"""
+    """双参考系实验保留基准训练配方，使用真实两帧观测窗口。"""
     import draccus
     import yaml
 
@@ -196,14 +196,8 @@ def test_dual_reference_config() -> None:
     actual = yaml.safe_load(file.read_text())
     baseline["job_name"] = "dp_handumi_tcp_dual_reference"
     baseline["policy"].update(use_relative_pose=True, n_obs_steps=2, serial_observation=False)
-    assert actual.pop("deploy_test") == {
-        "enable": True,
-        "test_data": "outputs/deploy/rm75b",
-        "test_steps": 1000,
-    }
     assert actual == baseline
     cfg = draccus.parse(TrainPipelineConfig, config_path=file, args=[])
-    assert cfg.deploy_test.enable is True
     assert cfg.policy.observation_delta_indices == [-1, 0]
     assert cfg.policy.action_delta_indices == list(range(-1, 15))
 

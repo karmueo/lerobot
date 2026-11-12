@@ -90,14 +90,6 @@ steps: 19466
 eval_steps: 500
 # 固定验证时的随机噪声，各数据并行进程按其序号偏移种子。
 eval_seed: 1000
-# 用固定的实机观测测试预测 TCP 是否接近目标；独立于验证损失与 best 选择。
-deploy_test:
-  # 改为 true 后启用；同时记录普通权重及已配置的 EMA 权重。
-  enable: false
-  # 相对于仓库根目录，目录内每次执行需包含 target.txt、manifest.json 和 inference_inputs。
-  test_data: outputs/deploy/rm75b
-  # 每隔此训练步数测试全部观测，最后一步额外测试一次。
-  test_steps: 1000
 # 对训练中的策略权重做指数移动平均。
 ema:
   # 随训练推进逐步增大 EMA 衰减系数。

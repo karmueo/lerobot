@@ -111,7 +111,6 @@ from lerobot.utils.constants import (
     PRETRAINED_MODEL_EMA_DIR,
     TRAINING_STATE_DIR,
 )
-from lerobot.utils.deploy_test import DeploymentReplay, should_run_deploy_test
 from lerobot.utils.import_utils import (
     _accelerate_available,
     _peft_available,
@@ -388,39 +387,6 @@ def compute_offline_eval_loss(
         for module, was_training in module_modes:
             if module.training != was_training:
                 module.train(was_training)
-
-
-def run_deployment_test(
-    cfg: TrainPipelineConfig,
-    step: int,
-    replay: DeploymentReplay | None,
-    policy: Any,
-    preprocessor: Any,
-    postprocessor: Any,
-    accelerator: "Accelerator",
-    ema: EMA | None,
-    trackio_logger: TrackioLogger | None,
-) -> None:
-    """所有 DDP 进程共同触发，仅主进程回放，其他进程在屏障等待。"""
-    if not should_run_deploy_test(cfg.deploy_test, step, cfg.steps):
-        return
-    try:
-        if is_main_process():
-            if replay is None or cfg.output_dir is None:
-                raise ValueError("deploy_test 未初始化测试数据或训练输出目录")
-            metrics = replay.evaluate(
-                accelerator.unwrap_model(policy),
-                preprocessor,
-                postprocessor,
-                cfg.output_dir,
-                step,
-                ema=ema,
-            )
-            logging.info("step %s: deploy_test=%s", step, metrics)
-            if trackio_logger is not None:
-                trackio_logger.log_dict(metrics, step=step, mode="eval")
-    finally:
-        accelerator.wait_for_everyone()
 
 
 def make_dataloaders(
@@ -888,13 +854,6 @@ def train(cfg: TrainPipelineConfig) -> None:
             **processor_kwargs,
         )
 
-    # 在进入训练循环前固定全部部署观测；关闭时不读取目录，也不要求实机 SDK。
-    deploy_replay = (
-        DeploymentReplay(Path(cfg.deploy_test.test_data), active_cfg)
-        if cfg.deploy_test.enable and is_main_process()
-        else None
-    )
-
     image_augmentation = _make_image_augmentation(cfg, dataset, device, accelerator.process_index)
     if image_augmentation is not None and is_main_process():
         logging.info(f"Image transforms run on {device} for {image_augmentation.image_keys}")
@@ -1136,10 +1095,6 @@ def train(cfg: TrainPipelineConfig) -> None:
                     if ema_eval_loss is not None:
                         offline_eval_metrics["ema_eval_loss"] = ema_eval_loss
                     trackio_logger.log_dict(offline_eval_metrics, step=step, mode="eval")
-
-        run_deployment_test(
-            cfg, step, deploy_replay, policy, preprocessor, postprocessor, accelerator, ema, trackio_logger
-        )
 
         if cfg.save_checkpoint and (is_saving_step or is_best_step):
             # Collective: every rank participates (gathers / DCP shard writes); rank-0-only file
