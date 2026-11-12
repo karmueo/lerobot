@@ -1,4 +1,4 @@
-# 原始分辨率视频的双帧串行观测训练；图像仅在加载和推理时缩放。
+# 旧 table 坐标数据的串行配置，保留用于参考；新双参考系模式不能直接使用本数据集。
 # 由 train_dp_handumi_tcp.sh 的 --config_path 加载，检查点写入脚本生成的训练目录。
 
 # 机器 GPU 编号；[1] 单卡，改为 [0, 1] 即双卡 DDP；覆盖继承的 CUDA_VISIBLE_DEVICES。
@@ -47,7 +47,7 @@ dataset:
 policy:
   # 使用 Diffusion Policy 预测动作序列。
   type: diffusion
-  # 文件保存 table 坐标系七维 TCP；预处理转为相对当前帧的内部十维表示。
+  # 新模式要求回合首帧参考系七维数据；本 table 数据会被拒绝，请改用 dual_reference 配置。
   use_relative_pose: true
   # 每次仅使用本轮停稳后的当前观测，将图像与完整 state 重复为两帧。
   n_obs_steps: 2
@@ -90,6 +90,14 @@ steps: 19466
 eval_steps: 500
 # 固定验证时的随机噪声，各数据并行进程按其序号偏移种子。
 eval_seed: 1000
+# 用固定的实机观测测试预测 TCP 是否接近目标；独立于验证损失与 best 选择。
+deploy_test:
+  # 改为 true 后启用；同时记录普通权重及已配置的 EMA 权重。
+  enable: false
+  # 相对于仓库根目录，目录内每次执行需包含 target.txt、manifest.json 和 inference_inputs。
+  test_data: outputs/deploy/rm75b
+  # 每隔此训练步数测试全部观测，最后一步额外测试一次。
+  test_steps: 1000
 # 对训练中的策略权重做指数移动平均。
 ema:
   # 随训练推进逐步增大 EMA 衰减系数。

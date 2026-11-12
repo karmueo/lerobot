@@ -22,7 +22,8 @@ import numpy as np
 import torch
 
 from lerobot.configs import is_depth_map
-from lerobot.processor import RelativeActionsProcessorStep, set_frame_to_identity, to_relative_pose
+from lerobot.processor import RelativeActionsProcessorStep, to_relative_pose
+from lerobot.processor.relative_pose_processor import dual_reference_state
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .io_utils import load_image_as_numpy
@@ -833,7 +834,8 @@ def _floor_stat_ranges(stats: dict[str, np.ndarray], min_range: float) -> dict[s
     for low_key, high_key in (("min", "max"), ("q01", "q99"), ("q10", "q90")):
         if low_key not in out or high_key not in out:
             continue
-        low, high = out[low_key].astype(np.float64), out[high_key].astype(np.float64)
+        low: np.ndarray = out[low_key].astype(np.float64)
+        high: np.ndarray = out[high_key].astype(np.float64)
         narrow = (high - low) < min_range
         center = (high + low) / 2.0
         out[low_key] = np.where(narrow, center - min_range / 2.0, low)
@@ -853,7 +855,7 @@ def compute_relative_pose_stats(
     sample_stride: int = 1,
     min_range: float = 1e-4,
 ) -> dict[str, dict[str, np.ndarray]]:
-    """在 SE(3) 相对位姿（rot6d）空间中计算 ``observation.state`` 与 ``action`` 的归一化统计量。
+    """在双参考系状态与旋转向量相对动作空间中计算 ``observation.state`` 与 ``action`` 的归一化统计量。
 
     逐帧复现训练时的采样方式：按 delta indices 取观测历史和动作块（越过回合边界时复制边界帧，
     与 ``LeRobotDataset`` 的填充一致），以 delta 0 帧为当前帧做 ``RelativePoseProcessorStep``
@@ -894,18 +896,17 @@ def compute_relative_pose_stats(
     action_stats = RunningQuantileStats()
     for begin in range(0, len(sample_rows), batch_size):
         rows = sample_rows[begin : begin + batch_size]
-        lower, upper = row_start[rows, None], row_end[rows, None] - 1
+        lower: np.ndarray = row_start[rows, None]
+        upper: np.ndarray = row_end[rows, None] - 1
         obs_rows = np.clip(rows[:, None] + obs_offsets[None, :], lower, upper)
         act_rows = np.clip(rows[:, None] + act_offsets[None, :], lower, upper)
 
         current = torch.from_numpy(all_states[rows])
-        rel_states = to_relative_pose(
-            torch.from_numpy(all_states[obs_rows]), current, state_pose_starts, state_pose_starts
+        rel_states = dual_reference_state(
+            torch.from_numpy(all_states[obs_rows]),
+            state_pose_starts,
+            [frame for frame, offset in enumerate(observation_delta_indices) if offset == 0],
         )
-        # 串行模式可有多个零偏移；每一帧都必须与预处理器一样使用精确单位位姿。
-        for frame, offset in enumerate(observation_delta_indices):
-            if offset == 0:
-                rel_states = set_frame_to_identity(rel_states, frame, state_pose_starts)
         rel_actions = to_relative_pose(
             torch.from_numpy(all_actions[act_rows]), current, action_pose_starts, state_pose_starts
         )

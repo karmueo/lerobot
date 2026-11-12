@@ -1255,6 +1255,13 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         try:
             saved_cfg = step_entry.get("config", {})
+            # 新相对位姿格式不可把旧 rot6d 配置按默认值加载。
+            if (
+                step_key in ("relative_pose_processor", "absolute_pose_processor")
+                and saved_cfg.get("enabled")
+                and saved_cfg.get("format_version") != 2
+            ):
+                raise ValueError("旧 10 维相对位姿处理器不再支持，请重新训练")
             step_overrides = overrides.get(step_key, {})
             merged_cfg = {**saved_cfg, **step_overrides}
             return step_class(**merged_cfg)

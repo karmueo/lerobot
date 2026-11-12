@@ -36,7 +36,7 @@ from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
 
 
 def checkpoint(root, relative=False, scheduler="DDPM", images=False, cameras=1, separate=True, serial=False):
-    """小网络保留真实调度器与处理器，统计量维度覆盖 7→10 的区别."""
+    """小网络保留真实调度器与处理器，统计量维度覆盖原始七维与双参考系十四维的区别."""
     torch.manual_seed(42)
     features = {OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(7,))}
     if images:
@@ -114,7 +114,7 @@ def test_roundtrip_full_sampler(tmp_path, relative, scheduler):
     else:
         assert not (output / "fastumi.json").exists()
         assert "fastumi.json" not in manifest["files"]
-    assert manifest["model_action_dim"] == (10 if relative else 7)
+    assert manifest["model_action_dim"] == 7
     assert manifest["action_slice"] == [1, 3]
     native = load_policy(source, "cpu")
     pre, post = load_processors(source, cfg, "cpu")

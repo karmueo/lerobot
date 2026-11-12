@@ -181,3 +181,44 @@ def test_yaml_gpu_selection(
     assert (
         f"--nproc-per-node={len(gpu_ids) if gpu_ids is not None else 2}" in capture.read_text().splitlines()
     )
+
+
+def test_dual_reference_config() -> None:
+    """双参考系实验保留基准训练配方，并默认开启实机观测回放。"""
+    import draccus
+    import yaml
+
+    from lerobot.configs.train import TrainPipelineConfig
+
+    folder = Path(__file__).resolve().parents[2] / "scripts/config/umi"
+    baseline = yaml.safe_load((folder / "dp_handumi_tcp_train.yaml").read_text())
+    file = folder / "dp_handumi_tcp_dual_reference_train.yaml"
+    actual = yaml.safe_load(file.read_text())
+    baseline["job_name"] = "dp_handumi_tcp_dual_reference"
+    baseline["policy"].update(use_relative_pose=True, n_obs_steps=2, serial_observation=False)
+    assert actual.pop("deploy_test") == {
+        "enable": True,
+        "test_data": "outputs/deploy/rm75b",
+        "test_steps": 1000,
+    }
+    assert actual == baseline
+    cfg = draccus.parse(TrainPipelineConfig, config_path=file, args=[])
+    assert cfg.deploy_test.enable is True
+    assert cfg.policy.observation_delta_indices == [-1, 0]
+    assert cfg.policy.action_delta_indices == list(range(-1, 15))
+
+
+def test_dual_reference_rejects_table_dataset(tmp_path: Path) -> None:
+    """声明 table 坐标的数据不可被误当作回合首帧坐标。"""
+    from types import SimpleNamespace
+
+    from lerobot.scripts.lerobot_train import _validate_relative_pose_dataset
+
+    (tmp_path / "meta").mkdir()
+    metadata = tmp_path / "meta/fastumi.json"
+    dataset = SimpleNamespace(meta=SimpleNamespace(root=tmp_path))
+    metadata.write_text('{"pose_frame": "table"}')
+    with pytest.raises(ValueError, match="episode_start_tcp"):
+        _validate_relative_pose_dataset(dataset)
+    metadata.write_text('{"pose_frame": "episode_start_tcp"}')
+    _validate_relative_pose_dataset(dataset)

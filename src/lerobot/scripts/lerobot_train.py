@@ -29,12 +29,14 @@ torchrun --nproc-per-node=8 $(which lerobot-train) \
 """
 
 import dataclasses
+import json
 import logging
 import math
 import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from pathlib import Path
 from pprint import pformat
 from typing import TYPE_CHECKING, Any
 
@@ -70,7 +72,7 @@ from lerobot.common.train_utils import (
     should_save_checkpoint,
     update_last_checkpoint,
 )
-from lerobot.configs import EvalConfig, JobConfig, parser
+from lerobot.configs import EvalConfig, JobConfig, PolicyFeature, parser
 from lerobot.configs.rewards import RewardModelConfig
 from lerobot.configs.train import CheckpointFormat, TrainPipelineConfig
 from lerobot.datasets import (
@@ -109,6 +111,7 @@ from lerobot.utils.constants import (
     PRETRAINED_MODEL_EMA_DIR,
     TRAINING_STATE_DIR,
 )
+from lerobot.utils.deploy_test import DeploymentReplay, should_run_deploy_test
 from lerobot.utils.import_utils import (
     _accelerate_available,
     _peft_available,
@@ -387,6 +390,39 @@ def compute_offline_eval_loss(
                 module.train(was_training)
 
 
+def run_deployment_test(
+    cfg: TrainPipelineConfig,
+    step: int,
+    replay: DeploymentReplay | None,
+    policy: Any,
+    preprocessor: Any,
+    postprocessor: Any,
+    accelerator: "Accelerator",
+    ema: EMA | None,
+    trackio_logger: TrackioLogger | None,
+) -> None:
+    """所有 DDP 进程共同触发，仅主进程回放，其他进程在屏障等待。"""
+    if not should_run_deploy_test(cfg.deploy_test, step, cfg.steps):
+        return
+    try:
+        if is_main_process():
+            if replay is None or cfg.output_dir is None:
+                raise ValueError("deploy_test 未初始化测试数据或训练输出目录")
+            metrics = replay.evaluate(
+                accelerator.unwrap_model(policy),
+                preprocessor,
+                postprocessor,
+                cfg.output_dir,
+                step,
+                ema=ema,
+            )
+            logging.info("step %s: deploy_test=%s", step, metrics)
+            if trackio_logger is not None:
+                trackio_logger.log_dict(metrics, step=step, mode="eval")
+    finally:
+        accelerator.wait_for_everyone()
+
+
 def make_dataloaders(
     cfg: TrainPipelineConfig,
     dataset: LeRobotDataset | StreamingLeRobotDataset,
@@ -590,11 +626,21 @@ def make_dataloaders(
     return dataloader, eval_dataloader
 
 
-def _with_relative_pose_stats(dataset: Any, policy_cfg: Any) -> dict[str, dict[str, Any]]:
-    """返回数据集统计量的副本，其中 state/action 换成 SE(3) 相对位姿空间中的统计量。
+def _validate_relative_pose_dataset(dataset: Any) -> None:
+    """检查已声明的原始坐标系；恢复训练也必须遵守同一约定。"""
+    # 原始状态必须已经使用回合首帧坐标，不能将 table 坐标误当作回合参考。
+    pose_meta = Path(dataset.meta.root) / "meta/fastumi.json"
+    if pose_meta.is_file():
+        pose_frame = json.loads(pose_meta.read_text()).get("pose_frame")
+        if pose_frame is not None and pose_frame != "episode_start_tcp":
+            raise ValueError(
+                "use_relative_pose=true 需要 episode_start_tcp 数据，不能使用 table 坐标；请使用 dual_reference 配置"
+            )
 
-    仅支持能提供 ``hf_dataset`` 的数据集（非流式、非 LanceDB 后端）。
-    """
+
+def _with_relative_pose_stats(dataset: Any, policy_cfg: Any) -> dict[str, dict[str, Any]]:
+    """计算双参考系状态和相对动作统计量，需要非流式的完整列。"""
+    _validate_relative_pose_dataset(dataset)
     try:
         hf_dataset = dataset.hf_dataset
     except AttributeError as err:
@@ -781,8 +827,10 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     processor_kwargs = ProcessorConfigKwargs()
     dataset_stats_for_processors = dataset.meta.stats
+    if getattr(active_cfg, "use_relative_pose", False):
+        _validate_relative_pose_dataset(dataset)
     if getattr(active_cfg, "use_relative_pose", False) and not cfg.resume:
-        # 相对位姿模式下模型看到的是相对当前帧的 rot6d 位姿，归一化统计量必须在相对空间重新计算
+        # 相对位姿模式下模型看到的是双参考系状态与旋转向量相对动作，归一化统计量必须在相对空间重新计算
         dataset_stats_for_processors = _with_relative_pose_stats(dataset, active_cfg)
     processor_dataset_stats = rename_stats(dataset_stats_for_processors, cfg.rename_map)
     if (processor_pretrained_path and not cfg.resume) or not processor_pretrained_path:
@@ -798,6 +846,12 @@ def train(cfg: TrainPipelineConfig) -> None:
             },
             "rename_observations_processor": {"rename_map": cfg.rename_map},
         }
+        if getattr(active_cfg, "use_relative_pose", False):
+            # 恢复训练时也使用内部十四维特征描述，原始输入接口仍为七维。
+            state_feature = policy.config.robot_state_feature
+            preprocessor_overrides["normalizer_processor"]["features"][OBS_STATE] = PolicyFeature(
+                state_feature.type, (active_cfg.model_state_dim,)
+            )
         postprocessor_overrides = {
             "unnormalizer_processor": {
                 "features": policy.config.output_features,
@@ -833,6 +887,13 @@ def train(cfg: TrainPipelineConfig) -> None:
             pretrained_revision=active_cfg.pretrained_revision,
             **processor_kwargs,
         )
+
+    # 在进入训练循环前固定全部部署观测；关闭时不读取目录，也不要求实机 SDK。
+    deploy_replay = (
+        DeploymentReplay(Path(cfg.deploy_test.test_data), active_cfg)
+        if cfg.deploy_test.enable and is_main_process()
+        else None
+    )
 
     image_augmentation = _make_image_augmentation(cfg, dataset, device, accelerator.process_index)
     if image_augmentation is not None and is_main_process():
@@ -1075,6 +1136,10 @@ def train(cfg: TrainPipelineConfig) -> None:
                     if ema_eval_loss is not None:
                         offline_eval_metrics["ema_eval_loss"] = ema_eval_loss
                     trackio_logger.log_dict(offline_eval_metrics, step=step, mode="eval")
+
+        run_deployment_test(
+            cfg, step, deploy_replay, policy, preprocessor, postprocessor, accelerator, ema, trackio_logger
+        )
 
         if cfg.save_checkpoint and (is_saving_step or is_best_step):
             # Collective: every rank participates (gathers / DCP shard writes); rank-0-only file

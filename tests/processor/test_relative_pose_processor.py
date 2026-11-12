@@ -37,6 +37,7 @@ from lerobot.processor import (
 from lerobot.processor.converters import create_transition
 from lerobot.processor.relative_pose_processor import (
     axis_angle_to_matrix,
+    dual_reference_state,
     matrix_to_axis_angle,
     matrix_to_rotation_6d,
     rotation_6d_to_matrix,
@@ -106,16 +107,18 @@ def test_relative_pose_matches_umi_homogeneous_formula():
     reference = _random_poses(generator, 4)
     values = _random_poses(generator, 4, 5)
     relative = to_relative_pose(values, reference, [0], [0])
-    assert relative.shape == (4, 5, 10)
+    assert relative.shape == (4, 5, 7)
 
     for b in range(4):
         base = _homogeneous(reference[b].numpy())
         for t in range(5):
             expected = np.linalg.inv(base) @ _homogeneous(values[b, t].numpy())
             np.testing.assert_allclose(relative[b, t, :3].numpy(), expected[:3, 3], atol=1e-9)
-            np.testing.assert_allclose(relative[b, t, 3:9].numpy(), expected[:2, :3].reshape(6), atol=1e-9)
+            np.testing.assert_allclose(
+                axis_angle_to_matrix(relative[b, t, 3:6]).numpy(), expected[:3, :3], atol=1e-9
+            )
     # 位姿组以外的维度（夹爪）保持绝对值
-    torch.testing.assert_close(relative[..., 9], values[..., 6])
+    torch.testing.assert_close(relative[..., 6], values[..., 6])
 
 
 def test_relative_pose_of_current_frame_is_identity():
@@ -123,7 +126,7 @@ def test_relative_pose_of_current_frame_is_identity():
     current = _random_poses(generator, 3)
     relative = to_relative_pose(current, current, [0], [0])
     torch.testing.assert_close(relative[:, :3], torch.zeros(3, 3, dtype=torch.float64), atol=1e-12, rtol=0)
-    torch.testing.assert_close(relative[:, 3:9], IDENTITY_ROT6D.expand(3, 6), atol=1e-12, rtol=0)
+    torch.testing.assert_close(relative[:, 3:6], torch.zeros(3, 3, dtype=torch.float64), atol=1e-12, rtol=0)
 
 
 def test_bimanual_pose_groups_round_trip():
@@ -132,7 +135,7 @@ def test_bimanual_pose_groups_round_trip():
     values = torch.cat([left, right], dim=-1)  # [pose6, gripper, pose6, gripper]
     reference = values[:, -1]
     relative = to_relative_pose(values, reference, [0, 7], [0, 7])
-    assert relative.shape == (2, 8, 20)
+    assert relative.shape == (2, 8, 14)
     restored = to_absolute_pose(relative, reference, [0, 7], [0, 7])
     # 轴角可能被规范化到 ‖r‖ <= π，比较旋转矩阵和其余维度
     for start in (0, 7):
@@ -160,10 +163,11 @@ def test_step_training_batch_uses_last_observation_frame_as_reference():
 
     rel_state = out[TransitionKey.OBSERVATION][OBS_STATE]
     rel_action = out[TransitionKey.ACTION]
-    assert rel_state.shape == (2, 2, 10) and rel_action.shape == (2, 8, 10)
+    assert rel_state.shape == (2, 2, 14) and rel_action.shape == (2, 8, 7)
     # 当前帧（最后一帧）为精确单位位姿（不留浮点误差）
-    assert torch.equal(rel_state[:, -1, :3], torch.zeros(2, 3))
-    assert torch.equal(rel_state[:, -1, 3:9], IDENTITY_ROT6D.float().expand(2, 6))
+    assert torch.equal(rel_state[:, -1, 7:13], torch.zeros(2, 6))
+    torch.testing.assert_close(rel_state[..., :7], state)
+    torch.testing.assert_close(rel_state[..., 13], state[..., 6])
     # 任何输入形状都会把锚点句柄交给策略（训练时由策略忽略）
     assert out[TransitionKey.OBSERVATION][RELATIVE_POSE_ANCHOR_KEY] is step.anchor
     torch.testing.assert_close(rel_action, to_relative_pose(action, state[:, -1], [0], [0]))
@@ -177,7 +181,7 @@ def test_step_inference_builds_history_and_absolute_uses_latched_anchor():
 
     out0 = relative_step(create_transition(observation={OBS_STATE: frames[0]}))
     history0 = out0[TransitionKey.OBSERVATION][OBS_STATE]
-    assert history0.shape == (1, 2, 10)
+    assert history0.shape == (1, 2, 14)
     # 首帧复制填满历史，两帧都为单位位姿
     torch.testing.assert_close(history0[:, 0], history0[:, 1])
     anchor = out0[TransitionKey.OBSERVATION][RELATIVE_POSE_ANCHOR_KEY]
@@ -185,7 +189,7 @@ def test_step_inference_builds_history_and_absolute_uses_latched_anchor():
 
     out1 = relative_step(create_transition(observation={OBS_STATE: frames[1]}))
     history1 = out1[TransitionKey.OBSERVATION][OBS_STATE]
-    torch.testing.assert_close(history1, to_relative_pose(frames[:2].transpose(0, 1), frames[1], [0], [0]))
+    torch.testing.assert_close(history1, dual_reference_state(frames[:2].transpose(0, 1), [0]))
 
     # 单步动作来自第 0 步生成的动作块，必须用第 0 步的参考位姿还原
     relative_action = to_relative_pose(frames[2], frames[0], [0], [0])
@@ -208,8 +212,8 @@ def test_step_transform_features_expands_pose_groups():
         PipelineFeatureType.ACTION: {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(14,))},
     }
     out = step.transform_features(features)
-    assert out[PipelineFeatureType.OBSERVATION][OBS_STATE].shape == (20,)
-    assert out[PipelineFeatureType.ACTION][ACTION].shape == (20,)
+    assert out[PipelineFeatureType.OBSERVATION][OBS_STATE].shape == (28,)
+    assert out[PipelineFeatureType.ACTION][ACTION].shape == (14,)
     back = AbsolutePoseProcessorStep(enabled=True, state_pose_starts=[0, 7]).transform_features(out)
     assert back[PipelineFeatureType.ACTION][ACTION].shape == (14,)
 
@@ -240,12 +244,12 @@ def test_compute_relative_pose_stats_matches_training_samples():
             obs_rows = [min(max(row + d, lo), hi - 1) for d in obs_deltas]
             act_rows = [min(max(row + d, lo), hi - 1) for d in act_deltas]
             current = states[row : row + 1].double()
-            rel_states.append(to_relative_pose(states[obs_rows].double()[None], current, [0], [0])[0])
+            rel_states.append(dual_reference_state(states[obs_rows].double()[None], [0])[0])
             rel_actions.append(to_relative_pose(actions[act_rows].double()[None], current, [0], [0])[0])
     rel_states = torch.cat(rel_states).numpy()
     rel_actions = torch.cat(rel_actions).numpy()
 
-    assert stats[OBS_STATE]["mean"].shape == (10,) and stats[ACTION]["mean"].shape == (10,)
+    assert stats[OBS_STATE]["mean"].shape == (14,) and stats[ACTION]["mean"].shape == (7,)
     np.testing.assert_allclose(stats[OBS_STATE]["min"], rel_states.min(0), atol=1e-6)
     np.testing.assert_allclose(stats[OBS_STATE]["max"], rel_states.max(0), atol=1e-6)
     np.testing.assert_allclose(stats[ACTION]["mean"], rel_actions.mean(0), atol=1e-6)
@@ -271,7 +275,7 @@ def test_single_observation_frame_stats_do_not_amplify_float_error():
     low = torch.from_numpy(stats["min"]).float()
     high = torch.from_numpy(stats["max"]).float()
     normalized = 2 * (rel - low) / (high - low) - 1
-    assert normalized[..., :9].abs().max() < 1e-3
+    assert normalized[..., 7:13].abs().max() < 1e-3
 
 
 def test_floor_stat_ranges_only_widens_narrow_dims():
@@ -329,7 +333,7 @@ def _identity_stats(state_dim: int, action_dim: int) -> dict[str, dict[str, torc
 def test_diffusion_config_model_dims_and_validation():
     config = _relative_pose_diffusion_config()
     config.validate_features()
-    assert config.model_state_dim == 10 and config.model_action_dim == 10
+    assert config.model_state_dim == 14 and config.model_action_dim == 7
 
     bad = _relative_pose_diffusion_config(relative_pose_state_starts=[3])
     with pytest.raises(ValueError, match="needs 6 dims"):
@@ -345,7 +349,7 @@ def test_diffusion_relative_pose_train_and_rollout(tmp_path):
 
     torch.manual_seed(0)
     config = _relative_pose_diffusion_config()
-    preprocessor, postprocessor = make_diffusion_pre_post_processors(config, _identity_stats(10, 10))
+    preprocessor, postprocessor = make_diffusion_pre_post_processors(config, _identity_stats(14, 7))
     policy = DiffusionPolicy(config)
 
     # 训练：数据集给出 (B, n_obs_steps, 7) 的 state 与 (B, horizon, 7) 的 action
@@ -357,7 +361,7 @@ def test_diffusion_relative_pose_train_and_rollout(tmp_path):
         "action_is_pad": torch.zeros(2, 8, dtype=torch.bool),
     }
     processed = preprocessor(batch)
-    assert processed[OBS_STATE].shape == (2, 2, 10) and processed[ACTION].shape == (2, 8, 10)
+    assert processed[OBS_STATE].shape == (2, 2, 14) and processed[ACTION].shape == (2, 8, 7)
     loss, _ = policy.forward(processed)
     loss.backward()
 
@@ -371,9 +375,9 @@ def test_diffusion_relative_pose_train_and_rollout(tmp_path):
     for t in range(5):
         observation = {OBS_STATE: frames[t], OBS_ENV_STATE: torch.randn(1, 2)}
         processed_obs = preprocessor(observation)
-        assert processed_obs[OBS_STATE].shape == (1, 2, 10)
+        assert processed_obs[OBS_STATE].shape == (1, 2, 14)
         model_action = policy.select_action(processed_obs)
-        assert model_action.shape == (1, 10)
+        assert model_action.shape == (1, 7)
         chunk_start = (t // config.n_action_steps) * config.n_action_steps
         # 队列中的动作必须以生成该动作块时的观测帧为参考还原
         expected = to_absolute_pose(model_action.clone(), frames[chunk_start], [0], [0])
@@ -399,7 +403,7 @@ def test_diffusion_relative_pose_rollout_with_stacked_history_latches_anchor():
 
     torch.manual_seed(0)
     config = _relative_pose_diffusion_config()
-    preprocessor, postprocessor = make_diffusion_pre_post_processors(config, _identity_stats(10, 10))
+    preprocessor, postprocessor = make_diffusion_pre_post_processors(config, _identity_stats(14, 7))
     policy = DiffusionPolicy(config).eval()
     relative_step = next(s for s in preprocessor.steps if isinstance(s, RelativePoseProcessorStep))
 
@@ -415,3 +419,50 @@ def test_diffusion_relative_pose_rollout_with_stacked_history_latches_anchor():
         expected = to_absolute_pose(model_action.clone(), frames[chunk_start], [0], [0])
         torch.testing.assert_close(postprocessor(model_action), expected, atol=1e-5, rtol=0)
         torch.testing.assert_close(relative_step.anchor.chunk, frames[chunk_start])
+
+
+@pytest.mark.parametrize("angle", [0.0, 1e-7, math.pi - 1e-5, math.pi])
+def test_rotvec_relative_action_boundary_roundtrip(angle: float) -> None:
+    """边界旋转通过独立齐次矩阵比较，避免轴角分支导致伪失败。"""
+    reference = torch.tensor([[0.3, -0.4, 0.2, 0.0, 0.0, math.pi / 2, 0.6]], dtype=torch.float64)
+    values = torch.tensor([[0.7, 0.1, -0.3, angle, 0.0, 0.0, 0.9]], dtype=torch.float64)
+    relative = to_relative_pose(values, reference, [0], [0])
+    expected = np.linalg.inv(_homogeneous(reference[0].numpy())) @ _homogeneous(values[0].numpy())
+    np.testing.assert_allclose(_homogeneous(relative[0].numpy()), expected, atol=1e-6)
+    restored = to_absolute_pose(relative, reference, [0], [0])
+    np.testing.assert_allclose(_homogeneous(restored[0].numpy()), _homogeneous(values[0].numpy()), atol=1e-6)
+    assert restored[0, 6] == values[0, 6]
+
+
+def test_legacy_stats_and_processors_are_rejected(tmp_path) -> None:
+    """旧统计量和无格式标记的处理器必须明确提示重训。"""
+    import json
+
+    from lerobot.policies.factory import make_pre_post_processors
+
+    cfg = _relative_pose_diffusion_config()
+    with pytest.raises(ValueError, match="旧 10 维"):
+        make_diffusion_pre_post_processors(cfg, _identity_stats(10, 10))
+    pre, post = make_diffusion_pre_post_processors(cfg, _identity_stats(14, 7))
+    pre.save_pretrained(tmp_path)
+    post.save_pretrained(tmp_path)
+    file = tmp_path / "policy_preprocessor.json"
+    saved = json.loads(file.read_text())
+    for step in saved["steps"]:
+        if step["registry_name"] == "relative_pose_processor":
+            step["config"].pop("format_version")
+    file.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="旧 10 维"):
+        make_pre_post_processors(cfg, pretrained_path=str(tmp_path))
+
+
+def test_legacy_weights_are_rejected() -> None:
+    """宽松加载同样不能接受旧动作宽度的网络。"""
+    from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
+
+    policy = DiffusionPolicy(_relative_pose_diffusion_config())
+    weights = policy.state_dict()
+    key = next(k for k in weights if "final_conv" in k and weights[k].ndim == 3)
+    weights[key] = torch.zeros(10, *weights[key].shape[1:])
+    with pytest.raises(ValueError, match="旧 10 维"):
+        policy.load_state_dict(weights, strict=False)

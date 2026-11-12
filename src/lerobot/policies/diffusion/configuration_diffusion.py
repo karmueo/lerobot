@@ -46,7 +46,7 @@ class DiffusionConfig(PreTrainedConfig):
             current step and additional steps going back).
         serial_observation: 串行部署时重复当前停稳观测，训练、验证和推理均不使用之前执行周期的历史。
         use_relative_pose: 是否使用 UMI / FastUMI 风格的 SE(3) 相对位姿：observation.state 历史与 action
-            块都表达为相对当前帧位姿的变换 ``inv(T_cur) @ T``，旋转编码为 rot6d；位姿组以外的维度
+            状态保留回合首帧参考系表示并拼接相对当前帧表示；action 使用 ``inv(T_cur) @ T``，旋转编码为旋转向量；位姿组以外的维度
             （如夹爪）保持绝对值。训练时 state/action 的统计量会在相对空间重新计算。
         relative_pose_state_starts: observation.state 中各位姿组的起始下标，每组 6 维
             ``[x, y, z, rx, ry, rz]``（轴角）。双臂可写成 ``[0, 7]``。
@@ -270,18 +270,22 @@ class DiffusionConfig(PreTrainedConfig):
 
     @property
     def model_state_dim(self) -> int:
-        """模型实际看到的 state 维度：启用相对位姿时每个位姿组从 6 维扩展为 9 维。"""
-        dim = self.robot_state_feature.shape[0]
+        """模型实际看到的 state 维度：拼接回合参考状态与当前 TCP 相对状态。"""
+        feature = self.robot_state_feature
+        if feature is None:
+            raise ValueError("Diffusion requires observation.state")
+        dim = feature.shape[0]
         if self.use_relative_pose:
-            dim += 3 * len(self.relative_pose_state_starts)
+            dim *= 2
         return dim
 
     @property
     def model_action_dim(self) -> int:
-        """模型实际预测的 action 维度：启用相对位姿时每个位姿组从 6 维扩展为 9 维。"""
-        dim = self.action_feature.shape[0]
-        if self.use_relative_pose:
-            dim += 3 * len(self.resolved_relative_pose_action_starts)
+        """模型动作保持原始维度，位置与旋转向量不展开。"""
+        feature = self.action_feature
+        if feature is None:
+            raise ValueError("Diffusion requires action")
+        dim = feature.shape[0]
         return dim
 
     def validate_features(self) -> None:
@@ -295,7 +299,7 @@ class DiffusionConfig(PreTrainedConfig):
             )
             validate_pose_starts(
                 self.resolved_relative_pose_action_starts,
-                self.action_feature.shape[0],
+                self.model_action_dim,
                 name="relative_pose_action_starts",
             )
 

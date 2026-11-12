@@ -87,6 +87,16 @@ class DiffusionPolicy(PreTrainedPolicy):
         self.diffusion = DiffusionModel(config)
 
         self.reset()
+        if config.use_relative_pose:
+            self.register_load_state_dict_pre_hook(self._validate_relative_weights)
+
+    def _validate_relative_weights(
+        self, module: nn.Module, state_dict: dict[str, Tensor], prefix: str, *args: Any
+    ) -> None:
+        """拒绝旧相对位姿网络，防止宽松加载产生部分随机初始化的策略。"""
+        expected = module.state_dict()
+        if any(key in expected and value.shape != expected[key].shape for key, value in state_dict.items()):
+            raise ValueError("相对位姿网络布局不匹配：旧 10 维格式不再支持，请重新训练 (state=14, action=7)")
 
     def get_optim_params(self) -> dict:
         return self.diffusion.parameters()
@@ -180,6 +190,12 @@ class DiffusionPolicy(PreTrainedPolicy):
                     self._queues[key].clear()
                     self._queues[key].extend(batch[key].unbind(dim=1))
                     exclude_keys.append(key)
+        images = batch.get(OBS_IMAGES)
+        if not self.config.serial_observation and images is not None and images.ndim == 6:
+            # 显式传入的真实图像历史与状态历史采用同一窗口，不能再嵌套一层队列。
+            self._queues[OBS_IMAGES].clear()
+            self._queues[OBS_IMAGES].extend(images.unbind(dim=1))
+            exclude_keys.append(OBS_IMAGES)
         state = batch.get(OBS_STATE)
         if (
             not self.config.serial_observation
@@ -257,7 +273,7 @@ class DiffusionModel(nn.Module):
             )
 
         # Build observation encoders (depending on which observations are provided).
-        # 启用相对位姿时 state 中每个位姿组扩展为 9 维（位置 + rot6d）
+        # 双参考系状态在每帧拼接，动作继续采用七维旋转向量布局。
         global_cond_dim = self.config.model_state_dim
         if self.config.image_features:
             num_images = len(self.config.image_features)

@@ -11,13 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""UMI / FastUMI 风格的 SE(3) 相对位姿表示。
+"""双参考系状态与 SE(3) 相对动作处理。
 
-数据集中的末端位姿以 ``[x, y, z, rx, ry, rz]``（位置 + 轴角）存储。本模块把观测历史和动作块
-都表达为相对"当前帧"位姿的齐次变换 ``inv(T_cur) @ T``，再编码为 ``[x, y, z] + rot6d``
-（旋转矩阵前两行，与 UMI 的 ``mat_to_pose10d`` 一致）。位姿组以外的维度（如夹爪）保持绝对值。
-
-每个位姿组在原始布局中占 6 维，在模型布局中占 9 维，其余维度按原顺序保留。
+原始 state/action 使用回合首帧 TCP 参考系的 [xyz, rotvec, gripper]。
+状态拼接原始表示与相对窗口末帧的表示，单臂由七维变为十四维；
+动作保持七维，执行时使用生成动作块时锁定的参考位姿还原。
 """
 
 from collections import deque
@@ -31,14 +29,14 @@ from torch import Tensor
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, TransitionKey
-from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.constants import OBS_STATE
 
 from .pipeline import ProcessorStep, ProcessorStepRegistry
 
 # 原始布局中一个位姿组的宽度（位置 3 + 轴角 3）
 RAW_POSE_DIM = 6
-# 模型布局中一个位姿组的宽度（位置 3 + rot6d 6）
-MODEL_POSE_DIM = 9
+# 相对动作继续采用位置 3 + 旋转向量 3，不扩展旋转维度
+MODEL_POSE_DIM = 6
 # 推理时预处理器写入观测字典的锚点句柄键名，策略生成新动作块时通过它锁定参考位姿
 RELATIVE_POSE_ANCHOR_KEY = "observation.relative_pose_anchor"
 
@@ -178,7 +176,7 @@ def validate_pose_starts(starts: Sequence[int], raw_dim: int, name: str = "pose_
 
 
 def relative_pose_model_dim(raw_dim: int, num_groups: int) -> int:
-    """原始维度对应的模型维度：每个位姿组从 6 维扩展为 9 维。"""
+    """原始维度对应的模型维度：位姿组保持位置与旋转向量共 6 维。"""
     return raw_dim + (MODEL_POSE_DIM - RAW_POSE_DIM) * num_groups
 
 
@@ -211,7 +209,7 @@ def to_relative_pose(
         reference_starts: ``reference`` 中与之一一对应的位姿组起始下标。
 
     Returns:
-        (B, D_model) 或 (B, T, D_model)。位姿组变为 ``[p_rel, rot6d(R_rel)]``，其中
+        (B, D_model) 或 (B, T, D_model)。位姿组变为 ``[p_rel, rotvec(R_rel)]``，其中
         ``R_rel = R_ref^T R``、``p_rel = R_ref^T (p - p_ref)``，即 ``inv(T_ref) @ T``；其余维度原样保留。
     """
     if len(value_starts) != len(reference_starts):
@@ -227,7 +225,7 @@ def to_relative_pose(
         rel_rotation = ref_rotation_t @ rotation
         rel_position = (ref_rotation_t @ (position - ref_position).unsqueeze(-1)).squeeze(-1)
         segments.append(rel_position)
-        segments.append(matrix_to_rotation_6d(rel_rotation))
+        segments.append(matrix_to_axis_angle(rel_rotation))
         cursor = value_start + RAW_POSE_DIM
     segments.append(values[..., cursor:])
     return torch.cat(segments, dim=-1)
@@ -258,11 +256,11 @@ def to_absolute_pose(
     for group_index, (value_start, reference_start) in enumerate(
         zip(value_starts, reference_starts, strict=True)
     ):
-        # 原始布局中前面每个位姿组比模型布局少 3 维，据此换算模型布局中的起始位置
+        # 相对动作与原始动作具有相同布局
         model_start = value_start + (MODEL_POSE_DIM - RAW_POSE_DIM) * group_index
         segments.append(values[..., model_cursor:model_start])
         rel_position = values[..., model_start : model_start + 3]
-        rel_rotation = rotation_6d_to_matrix(values[..., model_start + 3 : model_start + MODEL_POSE_DIM])
+        rel_rotation = axis_angle_to_matrix(values[..., model_start + 3 : model_start + MODEL_POSE_DIM])
         ref_position, ref_rotation = _pose_from_raw(reference, reference_start)
         rotation = ref_rotation @ rel_rotation
         position = (ref_rotation @ rel_position.unsqueeze(-1)).squeeze(-1) + ref_position
@@ -285,10 +283,18 @@ def set_frame_to_identity(relative: Tensor, frame_index: int, value_starts: Sequ
     for group_index, value_start in enumerate(value_starts):
         model_start = value_start + (MODEL_POSE_DIM - RAW_POSE_DIM) * group_index
         frame[..., model_start : model_start + 3] = 0.0
-        frame[..., model_start + 3 : model_start + MODEL_POSE_DIM] = torch.tensor(
-            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=out.dtype, device=out.device
-        )
+        frame[..., model_start + 3 : model_start + MODEL_POSE_DIM] = 0.0
     return out
+
+
+def dual_reference_state(
+    history: Tensor, starts: Sequence[int], identity_frames: Sequence[int] = (-1,)
+) -> Tensor:
+    """拼接回合参考状态与相对窗口末帧的状态；夹爪等非位姿分量各保留一份。"""
+    relative = to_relative_pose(history, history[:, -1], starts, starts)
+    for frame in identity_frames:
+        relative = set_frame_to_identity(relative, frame, starts)
+    return torch.cat((history, relative), dim=-1)
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +326,7 @@ class RelativePoseAnchor:
 @ProcessorStepRegistry.register("relative_pose_processor")
 @dataclass
 class RelativePoseProcessorStep(ProcessorStep):
-    """把 ``observation.state`` 历史和 ``action`` 块转换为相对当前帧的 SE(3) 位姿（rot6d 表示）。
+    """构造双参考系状态历史，并把动作块转成相对当前帧的旋转向量位姿。
 
     必须放在归一化之前，使归一化统计量描述的是相对空间中的分布。
 
@@ -339,6 +345,7 @@ class RelativePoseProcessorStep(ProcessorStep):
         n_obs_steps: 推理时缓存的观测帧数，应与策略的 ``n_obs_steps`` 一致。
     """
 
+    format_version: int = 2
     enabled: bool = False
     state_pose_starts: list[int] = field(default_factory=lambda: [0])
     action_pose_starts: list[int] | None = None
@@ -394,11 +401,11 @@ class RelativePoseProcessorStep(ProcessorStep):
         # 无论输入形状如何都把锚点句柄交给策略：只要经过 select_action 消费动作队列，
         # 就必须在生成新动作块时锁定参考位姿。训练时策略的 forward 会忽略它。
         new_observation[RELATIVE_POSE_ANCHOR_KEY] = self._anchor
-        relative_history = to_relative_pose(history, current, self.state_pose_starts, self.state_pose_starts)
         if self.serial_observation:
-            for frame in range(relative_history.shape[1]):
-                relative_history = set_frame_to_identity(relative_history, frame, self.state_pose_starts)
-        new_observation[OBS_STATE] = set_frame_to_identity(relative_history, -1, self.state_pose_starts)
+            # 直接调用处理步骤也重复完整当前状态，而非仅清零历史相对位姿。
+            history = current.unsqueeze(1).expand(-1, self.n_obs_steps, -1)
+        identity_frames = list(range(history.shape[1])) if self.serial_observation else [-1]
+        new_observation[OBS_STATE] = dual_reference_state(history, self.state_pose_starts, identity_frames)
         new_transition[TransitionKey.OBSERVATION] = new_observation
 
         action = new_transition.get(TransitionKey.ACTION)
@@ -414,6 +421,7 @@ class RelativePoseProcessorStep(ProcessorStep):
 
     def get_config(self) -> dict[str, Any]:
         return {
+            "format_version": 2,
             "enabled": self.enabled,
             "state_pose_starts": list(self.state_pose_starts),
             "action_pose_starts": None if self.action_pose_starts is None else list(self.action_pose_starts),
@@ -426,15 +434,18 @@ class RelativePoseProcessorStep(ProcessorStep):
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         if not self.enabled:
             return features
-        _expand_feature(features, PipelineFeatureType.OBSERVATION, OBS_STATE, len(self.state_pose_starts))
-        _expand_feature(features, PipelineFeatureType.ACTION, ACTION, len(self.resolved_action_pose_starts))
+        feature = features.get(PipelineFeatureType.OBSERVATION, {}).get(OBS_STATE)
+        if feature is not None:
+            features[PipelineFeatureType.OBSERVATION][OBS_STATE] = PolicyFeature(
+                type=feature.type, shape=(*feature.shape[:-1], 2 * feature.shape[-1])
+            )
         return features
 
 
 @ProcessorStepRegistry.register("absolute_pose_processor")
 @dataclass
 class AbsolutePoseProcessorStep(ProcessorStep):
-    """把模型输出的相对位姿动作（rot6d）还原为原始布局的绝对位姿（位置 + 轴角）。
+    """把模型输出的相对位姿动作（旋转向量）还原为原始布局的绝对位姿（位置 + 轴角）。
 
     放在反归一化之后。参考位姿的选择：
     - 单步动作 (B, D)：来自策略动作队列，用该动作块生成时锁定的 ``anchor.chunk``；
@@ -447,6 +458,7 @@ class AbsolutePoseProcessorStep(ProcessorStep):
         relative_step: 配对的预处理步骤（不序列化，加载后由工厂重新连接）。
     """
 
+    format_version: int = 2
     enabled: bool = False
     state_pose_starts: list[int] = field(default_factory=lambda: [0])
     action_pose_starts: list[int] | None = None
@@ -482,6 +494,7 @@ class AbsolutePoseProcessorStep(ProcessorStep):
 
     def get_config(self) -> dict[str, Any]:
         return {
+            "format_version": 2,
             "enabled": self.enabled,
             "state_pose_starts": list(self.state_pose_starts),
             "action_pose_starts": None if self.action_pose_starts is None else list(self.action_pose_starts),
@@ -492,7 +505,6 @@ class AbsolutePoseProcessorStep(ProcessorStep):
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         if not self.enabled:
             return features
-        _expand_feature(features, PipelineFeatureType.ACTION, ACTION, -len(self.resolved_action_pose_starts))
         return features
 
 

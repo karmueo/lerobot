@@ -2,6 +2,21 @@
 
 本文说明如何用 FastUMI 转换得到的 LeRobot 数据集训练 Diffusion Policy（DP），并按 UMI 的做法开启 SE(3) 相对位姿。文中还整理了各参数的含义和调参建议。
 
+## 双参考系 HandUMI 配置
+
+`use_relative_pose=true` 使用每帧十四维状态：先放回合首帧 TCP 参考系下的 `[xyz, rotvec, gripper]`，再放相对窗口末帧 TCP 的同样七维。夹爪值复制到两部分；当前帧相对自身的六维位姿精确为零。原始 state/action 接口仍为七维，均需预先转换到回合首帧参考系，位置单位米、旋转向量单位弧度。
+
+```bash
+scripts/train_dp_handumi_tcp.sh \
+  --config_path scripts/config/umi/dp_handumi_tcp_dual_reference_train.yaml
+```
+
+新配置使用 `umi-demo-tcp-dp-240_134` 数据集，保留基准的前置图像及颜色增强，真实观测窗口为 `t-1、t`。模型状态形状为 `(B, 2, 14)`，图像为 `(B, 2, 3, 134, 240)`。动作监督为 `t-1…t+14`，取 `t…t+7` 执行；七维相对动作以生成动作块时的 TCP 为锚点，后处理还原到回合参考系。
+
+该配置默认开启部署观测回放，启动前需准备 `outputs/deploy/rm75b` 中的真实两帧记录，格式见第 7 节。
+
+旧十维相对位姿检查点及统计量必须重新训练。旧 `native_current` YAML 仍保留，但其 table 坐标数据不满足新模式；训练会拒绝该参考系，请改用上述配置或回合首帧坐标数据。`use_relative_pose=false` 的模式不变。
+
 ## 1. 前提条件
 
 数据集需要满足：
@@ -101,7 +116,7 @@ outputs/train/<job>/
 
 | 参数 | 本例取值 | 含义 | 调参建议 |
 |---|---|---|---|
-| `--policy.use_relative_pose` | `true` | 以当前帧为参考，把状态历史和动作块转换为 SE(3) 相对位姿，旋转用 rot6d 表示，因此 7 维变为 10 维。推理时后处理器会自动转回绝对位姿 | UMI 类数据（位姿在采集起点坐标系下）建议开启 |
+| `--policy.use_relative_pose` | `true` | 状态拼接回合首帧参考系七维与当前 TCP 相对七维，得到十四维；相对动作使用七维旋转向量。推理后处理器还原到回合首帧参考系 | UMI 类数据（位姿在采集起点坐标系下）建议开启 |
 | `--policy.relative_pose_state_starts` | `'[0]'` | `observation.state` 中各个位姿组的起始下标 | 单臂写 `'[0]'`；双臂例如 `'[0,7]'`，按实际布局填写 |
 | `--policy.relative_pose_action_starts` | 不设 | `action` 中各个位姿组的起始下标。不设时和 state 相同 | 只有 action 布局和 state 不同时才需要设置 |
 | `--policy.relative_pose_stats_stride` | 不设（1） | 训练前在相对空间重新计算归一化统计量时，每隔多少帧采样一次 | 数据量很大、统计耗时太长时，可以设为 `5`～`10` |
@@ -179,3 +194,51 @@ outputs/train/<job>/
 - **`output_dir` 已存在而报错**：换一个新的输出目录，或者加 `--resume=true`，接着上次的进度继续训练。
 - **改了 `--optimizer.lr` 但学习率没变**：要改用 `--policy.optimizer_lr`，见 3.5 节。
 - **多卡时学习率和步数会不会自动调整**：不会。总 batch 等于每卡 batch 乘以 GPU 数，`--steps` 需要按 2.1 节的公式重新计算。
+
+## 7. 训练期间回放回合首帧参考系的实机观测
+
+对于单臂、单相机、原始 7 维 TCP 的 `episode_start_tcp` 双参考系 Diffusion，串行和真实历史模式均支持部署观测回放。以下配置已包含在 `dp_handumi_tcp_dual_reference_train.yaml` 中：
+
+```yaml
+deploy_test:
+  enable: true
+  test_data: outputs/deploy/rm75b
+  test_steps: 1000
+```
+
+准备好下述实机记录后，使用真实两帧配置启动：
+
+```bash
+bash scripts/train_dp_handumi_tcp.sh --config_path scripts/config/umi/dp_handumi_tcp_dual_reference_train.yaml
+```
+
+上述双参考系配置默认开启测试（`deploy_test.enable: true`）。相对数据路径从仓库根目录解析。
+每个实机执行目录需包含 `target.txt`（如 `x=0.317403, y=0.062989, z=0.012430`，单位为米）、
+`manifest.json` 和 `inference_inputs/<样本>/observation.json` 及其引用的图像。
+启动时校验并固定全部样本；每隔 `test_steps` 步和训练最后一步，按部署记录的去噪步数及种子重新推理。
+测试使用当前训练权重；配置了 EMA 时额外测试 EMA，两套权重共享相同噪声序列。
+
+Trackio 横轴为训练步数，指标位于 `eval/deploy_test/{live|ema}/{overall|执行目录名}/`：
+
+| 指标 | 含义 |
+|---|---|
+| `endpoint_distance_m` | 动作块末步 TCP 到目标的平均距离，越低越接近 |
+| `progress_m` | 当前距离减去末步距离的均值，正值表示接近，负值表示远离 |
+| `approach_ratio` | 末步比当前 TCP 更接近目标的观测比例，范围为 0～1 |
+| `count` | 参与统计的观测数量；总体按每条观测等权统计 |
+
+报告保存在本次训练输出的 `deploy_test/step_<训练步数>/summary.json` 和 `predictions.json`。
+逐条结果包含目标、当前 TCP、预测 TCP 的 base 坐标、全部执行步的距离和接近判断；关闭 Trackio 仍会生成报告。
+测试会使用观测中的 `anchor` 将后处理动作转换到 base 坐标系，再与 `target.txt` 比较。
+
+这是固定真实观测上的离线诊断，不连接机器人，也不代表闭环抓取成功率；不改变现有验证损失和 best 检查点选择。
+支持单卡和 DDP，不支持分片训练；部署记录必须提供 `episode_start_tcp` 状态，旧 `current_tcp` 记录不适用于双参考系输入。
+
+
+### 双参考系两帧配置的距离评估
+
+`dp_handumi_tcp_dual_reference_train.yaml` 已包含 `deploy_test`，默认 `enable: true`，每 `test_steps: 1000` 步及最终步评估普通权重和 EMA 权重。`test_data` 默认 `outputs/deploy/rm75b`，可指定一个执行目录或包含多个执行目录的父目录。
+
+真实两帧模式要求 `manifest.json` 的 `policy.captured_frames: 2`，以及每条 `observation.json` 的 `captured_frames: 2`、按 `t-1、t` 排列的两张 `images` 和两行七维 `states`。两处 `pose_reference` 均须为 `episode_start_tcp`；`anchor` 为回合参考系到机器人基座的变换，`capture_tcp` 为当前帧 TCP 的基座位姿。图像应与训练原始输入一致（本配置宽 240、高 134），缺帧或参考系不匹配会在训练开始前报错。单帧串行模式仍要求 `captured_frames: 1`。
+
+各执行目录仍需 `target.txt`（基座系目标 xyz，单位米）、`manifest.json` 和 `inference_inputs`。评估记录终点距离、接近量和接近比例，输出位置及 Trackio 指标与上文相同，不参与 best 检查点选择。

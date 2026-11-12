@@ -151,7 +151,7 @@ def test_preprocessor_roundtrip_serialization_and_black_padding(tmp_path: Path, 
     processed = pre(raw)
     torch.testing.assert_close(processed[OBS_STATE][:, 0], processed[OBS_STATE][:, 1], atol=0, rtol=0)
     torch.testing.assert_close(processed[IMAGE][:, 0], processed[IMAGE][:, 1], atol=0, rtol=0)
-    assert processed[OBS_STATE].shape == (1, 2, 10 if relative else 7)
+    assert processed[OBS_STATE].shape == (1, 2, 14 if relative else 7)
     # mean=0.5、std=0.25，归一化前的黑边 0 应成为 -2。
     torch.testing.assert_close(processed[IMAGE][..., 0, :], torch.full((1, 2, 3, 64), -2.0))
     torch.testing.assert_close(post(processed[ACTION]), action, atol=1e-6, rtol=1e-6)
@@ -171,9 +171,9 @@ def test_preprocessor_roundtrip_serialization_and_black_padding(tmp_path: Path, 
 def test_serial_relative_statistics_are_exact_identity() -> None:
     cfg = serial_config(True)
     stats = statistics(cfg)
-    identity = torch.tensor([0, 0, 0, 1, 0, 0, 0, 1, 0], dtype=torch.float32)
+    identity = torch.zeros(6)
     torch.testing.assert_close(
-        torch.as_tensor(stats[OBS_STATE]["mean"][:9]).float(), identity, atol=0, rtol=0
+        torch.as_tensor(stats[OBS_STATE]["mean"][7:13]).float(), identity, atol=0, rtol=0
     )
     # 常量位姿的归一化范围仍有下限，避免除零和微小误差放大。
     assert np.all(stats[OBS_STATE]["max"] - stats[OBS_STATE]["min"] > 0)
@@ -182,7 +182,7 @@ def test_serial_relative_statistics_are_exact_identity() -> None:
     transition = {"observation": {OBS_STATE: trajectory()[1:2].unsqueeze(0).expand(-1, 2, -1)}}
     # 直接检查归一化前的精确单位位姿，而非被统计范围抵消后的值。
     output = relative_step(transition)["observation"][OBS_STATE]
-    torch.testing.assert_close(output[0, :, :9], identity.expand(2, -1), atol=0, rtol=0)
+    torch.testing.assert_close(output[0, :, 7:13], identity.expand(2, -1), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("relative", [False, True])
@@ -199,8 +199,6 @@ def test_serial_online_queue_and_latched_anchor(monkeypatch: pytest.MonkeyPatch,
         torch.testing.assert_close(batch[OBS_STATE][:, 0], batch[OBS_STATE][:, 1], atol=0, rtol=0)
         torch.testing.assert_close(batch[OBS_IMAGES][:, 0], batch[OBS_IMAGES][:, 1], atol=0, rtol=0)
         result = torch.zeros(1, cfg.n_action_steps, cfg.model_action_dim)
-        if relative:
-            result[..., 3] = result[..., 7] = 1
         result[..., -1] = 0.65
         return result
 
@@ -257,3 +255,30 @@ def test_repeat_rejects_invalid_or_empty_history() -> None:
         repeat_latest_observation(torch.empty(1, 0, 7), 2, 2)
     with pytest.raises(ValueError, match="history"):
         repeat_latest_observation(torch.zeros(7), 2, 2)
+
+
+def test_real_history_images_and_state_share_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """显式提供 t-1、t 图像与状态时，在线队列不得把历史再堆叠一次。"""
+    cfg = serial_config(True)
+    cfg.serial_observation = False
+    cfg.normalization_mapping = dict.fromkeys(("STATE", "ACTION", "VISUAL"), NormalizationMode.IDENTITY)
+    pre, post = make_diffusion_pre_post_processors(cfg)
+    policy = DiffusionPolicy(cfg).eval()
+    seen = []
+
+    def generate(batch: dict, noise: torch.Tensor | None = None) -> torch.Tensor:
+        seen.append(batch)
+        assert batch[OBS_STATE].shape == (1, 2, 14)
+        assert batch[OBS_IMAGES].shape == (1, 2, 1, 3, 64, 64)
+        return torch.zeros(1, cfg.n_action_steps, 7)
+
+    monkeypatch.setattr(policy.diffusion, "generate_actions", generate)
+    states = trajectory()
+    for t in range(1, 4):
+        images = torch.stack([torch.full((3, 48, 80), float(t - 1)), torch.full((3, 48, 80), float(t))])[None]
+        post(policy.select_action(pre({OBS_STATE: states[t - 1 : t + 1][None], IMAGE: images})))
+    assert len(seen) == 2
+    torch.testing.assert_close(seen[0][OBS_STATE][0, :, :7], states[:2])
+    torch.testing.assert_close(seen[1][OBS_STATE][0, :, :7], states[2:4])
+    assert seen[0][OBS_IMAGES][0, 0].max() == 0
+    torch.testing.assert_close(seen[0][OBS_IMAGES][0, 1].max(), torch.tensor(1.0))

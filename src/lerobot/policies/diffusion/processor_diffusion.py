@@ -18,6 +18,7 @@ from typing import Any
 
 import torch
 
+from lerobot.configs import PolicyFeature
 from lerobot.processor import (
     AbsolutePoseProcessorStep,
     DiffusionObservationProcessorStep,
@@ -61,7 +62,7 @@ def make_diffusion_pre_post_processors(
 
     When ``config.use_relative_pose`` is enabled, an SE(3) relative-pose step is inserted before
     normalization and its inverse after unnormalization (UMI / FastUMI style):
-    ``raw -> relative pose (rot6d) -> normalize -> model -> unnormalize -> absolute pose``.
+    ``raw -> dual reference state / relative rotvec action -> normalize -> model -> unnormalize -> absolute pose``.
     The provided ``dataset_stats`` must then describe the relative space (see
     ``compute_relative_pose_stats``).
 
@@ -74,7 +75,26 @@ def make_diffusion_pre_post_processors(
     if not config.use_relative_pose and not needs_observation_step:
         return make_default_pre_post_processors(config, dataset_stats)
 
+    # 归一化作用于模型内部布局，外部原始特征仍保持七维。
+    if config.use_relative_pose and dataset_stats is not None:
+        for key, width in (
+            ("observation.state", config.model_state_dim),
+            ("action", config.model_action_dim),
+        ):
+            for name, value in dataset_stats.get(key, {}).items():
+                if name != "count" and torch.as_tensor(value).numel() != width:
+                    raise ValueError(
+                        "相对位姿统计量不匹配：旧 10 维格式不再支持，请重新训练 (state=14, action=7)"
+                    )
     steps = make_default_policy_processor_steps(config, dataset_stats)
+    if config.use_relative_pose:
+        steps.normalize.features = dict(steps.normalize.features)
+        state_feature = config.robot_state_feature
+        if state_feature is None:
+            raise ValueError("双参考系模式需要 observation.state")
+        steps.normalize.features["observation.state"] = PolicyFeature(
+            state_feature.type, (config.model_state_dim,)
+        )
     # 先在输入所在设备缩图，避免单帧部署输入为 CPU 原图时将 1080p 历史整体搬入 GPU。
     input_steps: list[ProcessorStep] = [steps.rename_observations, steps.add_batch_dim]
     if needs_observation_step:

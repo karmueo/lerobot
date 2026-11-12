@@ -38,6 +38,7 @@ from lerobot.utils.sample_weighting import SampleWeightingConfig
 
 from . import parser
 from .default import DatasetConfig, EvalConfig, JobConfig, PeftConfig, TrackioConfig
+from .deploy_test import DeployTestConfig
 from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
 
@@ -168,6 +169,8 @@ class TrainPipelineConfig(HubMixin):
     eval_steps: int = 0
     # 固定验证噪声，同时隔离验证前后的训练随机状态；None 保持原有随机行为。
     eval_seed: int | None = None
+    # 独立于留出集损失验证，以固定的实机观测衡量预测 TCP 是否接近目标。
+    deploy_test: DeployTestConfig = field(default_factory=DeployTestConfig)
     # 使用 EMA 参数计算用于选择最佳检查点的验证损失。
     eval_use_ema: bool = False
     # Cap on total eval samples, split uniformly across tasks (0 = use all held-out data).
@@ -312,6 +315,8 @@ class TrainPipelineConfig(HubMixin):
             )
 
         active_cfg = self.trainable_config
+
+        self.deploy_test.validate_policy(self.policy, is_sharded=self.parallelism.is_sharded)
 
         # `--peft.*` and `--policy.use_peft=true` both request PEFT training: normalize them so that
         # `make_policy` and the training loop see the same thing.
