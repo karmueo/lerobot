@@ -1,0 +1,46 @@
+# 回合首帧 TCP 下的七维 ACT；图像已中心裁剪并面积缩放为高134、宽240。
+# 启动器按机器 GPU 编号选卡，并为本次训练生成独立输出目录。
+gpu_ids: [0, 1]
+dataset:
+  # 相对路径从仓库根目录解析；更换数据时同时修改 repo_id。
+  root: data/handumi_data/umi-demo-tcp-dp-240_134
+  repo_id: handumi/umi-demo-tcp-dp-240_134
+  eval_split: 0.1
+  eval_split_strategy: random
+  eval_split_seed: 1000
+  video_backend: torchcodec
+  image_transforms:
+    enable: false
+policy:
+  type: act
+  device: cuda
+  push_to_hub: false
+  n_obs_steps: 1
+  # 当前帧起预测50步；执行前10步再重新观测，不进行时间集成。
+  chunk_size: 50
+  n_action_steps: 10
+  temporal_ensemble_coeff: null
+  vision_backbone: resnet18
+  pretrained_backbone_weights: ResNet18_Weights.IMAGENET1K_V1
+  use_vae: true
+  kl_weight: 10.0
+  # 使用 ACT 原生 AdamW 预设；学习率须在 policy 内配置。
+  optimizer_lr: 1.0e-5
+  optimizer_lr_backbone: 1.0e-5
+  optimizer_weight_decay: 1.0e-4
+job_name: act_handumi_tcp
+seed: 1000
+batch_size: 128
+num_workers: 8
+steps: 30000
+eval_steps: 1000
+eval_seed: 1000
+# 0表示使用完整留出验证集；ACT验证loss为归一化L1，不含训练KL项。
+max_eval_samples: 0
+eval_use_ema: false
+save_freq: 1000
+log_freq: 200
+env_eval_freq: 0
+keep_best_and_last: true
+trackio:
+  enable: true

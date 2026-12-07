@@ -1,0 +1,62 @@
+# 原分辨率单路图像、回合起始 TCP 下的七维状态/动作；不执行机器人控制。
+gpu_ids: [0, 1]
+dataset:
+  root: data/handumi_data/umi-demo-tcp-native-episode
+  repo_id: handumi/umi-demo-tcp-native-episode
+  eval_split: 0.1
+  eval_split_strategy: random
+  eval_split_seed: 1000
+  video_backend: torchcodec
+  # 保留 uint8 到训练进程，减少原分辨率视频的进程间传输和共享内存占用。
+  return_uint8: true
+  image_transforms:
+    enable: false
+policy:
+  path: lerobot/smolvla_base
+  # 固定本次核验的基础权重版本，避免远端 main 更新影响复现实验。
+  pretrained_revision: d9f33c94a60fb382c90dea2164c96845bd955e28
+  device: cuda
+  push_to_hub: false
+  # 基础配置是六维状态、三路相机；必须清空，交由数据集推断七维单路接口。
+  input_features: null
+  n_obs_steps: 1
+  chunk_size: 50
+  n_action_steps: 10
+  num_steps: 10
+  use_cache: true
+  resize_imgs_with_padding: [512, 512]
+  empty_cameras: 0
+  freeze_vision_encoder: true
+  train_expert_only: true
+  train_state_proj: true
+  adapt_to_pi_aloha: false
+  use_delta_joint_actions_aloha: false
+  optimizer_lr: 1.0e-4
+  # 调度器和训练step均按微批次计数；累积2次后对应1000/30000次优化器更新。
+  scheduler_warmup_steps: 2000
+  scheduler_decay_steps: 60000
+rename_map:
+  observation.images.front: observation.images.camera1
+accelerator:
+  mixed_precision: bf16
+  gradient_accumulation:
+    steps: 2
+  ddp:
+    find_unused_parameters: true
+job_name: smolvla_handumi_tcp
+seed: 1000
+# batch_size 是每卡微批次：8 × 2卡 × 累积2次 = 有效batch 32。
+batch_size: 8
+num_workers: 4
+steps: 60000
+eval_steps: 2000
+eval_seed: 1000
+# 正式训练验证全量留出帧；Flow Matching loss 仅在相同评估协议内比较。
+max_eval_samples: 0
+eval_use_ema: false
+save_freq: 2000
+log_freq: 200
+env_eval_freq: 0
+keep_best_and_last: true
+trackio:
+  enable: false

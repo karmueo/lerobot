@@ -1,0 +1,59 @@
+# 独立双卡短跑；此文件完整列出配置，避免依赖 YAML 合并或修改正式配置。
+gpu_ids: [0, 1]
+dataset:
+  root: data/handumi_data/umi-demo-tcp-native-episode
+  repo_id: handumi/umi-demo-tcp-native-episode
+  eval_split: 0.1
+  eval_split_strategy: random
+  eval_split_seed: 1000
+  video_backend: torchcodec
+  return_uint8: true
+  image_transforms:
+    enable: false
+policy:
+  path: lerobot/smolvla_base
+  pretrained_revision: d9f33c94a60fb382c90dea2164c96845bd955e28
+  device: cuda
+  push_to_hub: false
+  # 保留预训练网络结构，只让输入接口按本地七维单相机数据重新推断。
+  input_features: null
+  n_obs_steps: 1
+  chunk_size: 50
+  n_action_steps: 10
+  num_steps: 10
+  use_cache: true
+  resize_imgs_with_padding: [512, 512]
+  empty_cameras: 0
+  freeze_vision_encoder: true
+  train_expert_only: true
+  train_state_proj: true
+  adapt_to_pi_aloha: false
+  use_delta_joint_actions_aloha: false
+  optimizer_lr: 1.0e-4
+  # 训练step按微批次计数；累积2次，对应预热10次、总计100次优化器更新。
+  scheduler_warmup_steps: 20
+  scheduler_decay_steps: 200
+rename_map:
+  observation.images.front: observation.images.camera1
+accelerator:
+  mixed_precision: bf16
+  gradient_accumulation:
+    steps: 2
+  ddp:
+    find_unused_parameters: true
+job_name: smolvla_handumi_tcp_smoke
+seed: 1000
+batch_size: 8
+num_workers: 4
+steps: 200
+eval_steps: 100
+eval_seed: 1000
+# 短跑只限制验证帧数，不缩减回合划分；独立物理评估仍覆盖26个验证回合。
+max_eval_samples: 128
+eval_use_ema: false
+save_freq: 100
+log_freq: 20
+env_eval_freq: 0
+keep_best_and_last: true
+trackio:
+  enable: false
