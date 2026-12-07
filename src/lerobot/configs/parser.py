@@ -74,8 +74,8 @@ def _encode_dtype(value: torch.dtype, declared_type: type | None = None) -> str:
     return str(value).removeprefix("torch.")
 
 
-def _flatten_to_cli_args(d: dict, prefix: str = "") -> list[str]:
-    """Recursively flatten a nested dict to CLI-style args (e.g. {"lr": 1e-4} -> ["--lr=0.0001"])."""
+def _flatten_to_cli_args(d: dict[str, Any], prefix: str = "") -> list[str]:
+    """递归转换 YAML 覆盖项；显式 null 必须保留，才能清空预训练配置中的旧值。"""
     args = []
     for key, value in d.items():
         if key in (PATH_KEY, draccus.CHOICE_TYPE_KEY):
@@ -87,7 +87,9 @@ def _flatten_to_cli_args(d: dict, prefix: str = "") -> list[str]:
             args.extend(_flatten_to_cli_args(value, full_key))
         elif isinstance(value, list):
             args.append(f"--{full_key}={json.dumps(value)}")
-        elif value is not None:
+        elif value is None:
+            args.append(f"--{full_key}=null")
+        else:
             args.append(f"--{full_key}={value}")
     return args
 

@@ -215,13 +215,13 @@ def test_flatten_bool_values():
     assert "--name=test" in args
 
 
-def test_flatten_none_values_skipped():
-    """Test that None values are not included in flattened args."""
+def test_flatten_none_values_preserved():
+    """显式 null 是清空预训练配置的有效覆盖，不能与未提供字段混同。"""
     d = {"lr": 0.001, "path_override": None, "name": "test"}
     args = _flatten_to_cli_args(d)
     assert any("lr=" in a for a in args)
     assert any("name=" in a for a in args)
-    assert not any("path_override" in a for a in args)
+    assert "--path_override=null" in args
 
 
 def test_flatten_nested_with_bools():
