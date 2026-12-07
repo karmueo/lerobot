@@ -34,7 +34,7 @@ pre-commit run --all-files                           # 检查与格式化（ruff
 - **`policies/`** — 每种策略位于独立子目录中，均继承 `pretrained.py` 中的 `PreTrainedPolicy`（`nn.Module` + `HubMixin`）。`factory.py` 中的工厂采用延迟导入。
 - **`processor/`** — 数据转换流水线。基类 `ProcessorStep` 配有注册机制，`DataProcessorPipeline` / `PolicyProcessorPipeline` 将各处理步骤串联起来。
 - **`datasets/`** — 包含 `LeRobotDataset`（支持按回合采样和视频解码）与 `LeRobotDatasetMetadata`。
-- **`envs/`** — 基类 `EnvConfig` 位于 `configs.py`，工厂位于 `factory.py`。每个环境子类定义 `gym_kwargs` 和 `create_envs()`。
+- **`envs/`** — `configs.py` 中的 `EnvConfig` 负责配置，`factory.py` 中的 `make_env()` 和 `make_task_env()` 构建环境。`sim_settings()` 将配置转换为 `lerobot.sim.integrations.<type>` 中 `env_fns()` 的参数。
 - **`robots/`、`motors/`、`cameras/`、`teleoperators/`** — 硬件抽象层。
 - **`types.py` 和 `configs/types.py`** — 核心类型别名和特征类型定义。
 
