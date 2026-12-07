@@ -15,11 +15,12 @@
 # limitations under the License.
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
 
-from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy, VLAFlowMatching
 
 
 @pytest.mark.parametrize("resize", [(4, 4), None])
@@ -41,3 +42,43 @@ def test_prepare_images_normalizes_uint8_inputs_before_resizing(resize):
     assert image_masks[0].tolist() == [True]
     if resize is None:
         torch.testing.assert_close(images[0], image.float() / 255.0 * 2.0 - 1.0)
+
+
+def test_denoising_preserves_self_and_cross_attention_prefix_cache() -> None:
+    """真实DynamicCache在连续去噪时保留交叉前缀，并删除自注意力新增的suffix。"""
+    transformers = pytest.importorskip("transformers")
+    cache = transformers.DynamicCache()
+    prefix = torch.randn(2, 1, 5, 4)
+    for layer in (0, 1):
+        cache.update(prefix.clone(), prefix.clone(), layer)
+    actions = torch.randn(2, 3, 4)
+    padding = torch.ones(2, 3, dtype=torch.bool)
+
+    def forward(
+        *, past_key_values: Any, inputs_embeds: list[torch.Tensor | None], **kwargs: Any
+    ) -> tuple[list[torch.Tensor | None], Any]:
+        """模拟交替层：self追加suffix，而cross只读取已缓存的固定prefix。"""
+        assert inputs_embeds[1] is not None
+        suffix = inputs_embeds[1].unsqueeze(1)
+        past_key_values.update(suffix, suffix, 0)
+        return [None, inputs_embeds[1]], past_key_values
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(chunk_size=3, use_cache=True),
+        embed_suffix=lambda value, timestep: (value, padding, padding),
+        vlm_with_expert=SimpleNamespace(forward=forward),
+        action_out_proj=torch.nn.Identity(),
+    )
+    for _ in range(3):
+        output = VLAFlowMatching.denoise_step(
+            model,
+            prefix_pad_masks=torch.ones(2, 5, dtype=torch.bool),
+            past_key_values=cache,
+            x_t=actions,
+            timestep=torch.ones(2),
+        )
+        assert torch.isfinite(output).all()
+        for layer in cache.layers:
+            assert layer.get_seq_length() == 5
+            torch.testing.assert_close(layer.keys, prefix)
+            torch.testing.assert_close(layer.values, prefix)

@@ -853,9 +853,9 @@ class VLAFlowMatching(nn.Module):
             use_cache=self.config.use_cache,
         )
         if past_key_values is not None:
-            # Self-attention layers append suffix K/V in place; restore the prefix for the next step.
-            for layer in past_key_values.layers:
-                layer.crop(prefix_len - layer.get_seq_length())
+            # crop接收目标绝对长度：自注意力层删去新增suffix，交叉注意力层保留只读prefix。
+            # 不能将长度差0传给crop，否则会清空交叉注意力缓存，导致下一次去噪失败。
+            past_key_values.crop(prefix_len)
         suffix_out = outputs_embeds[1]
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         suffix_out = suffix_out.to(dtype=torch.float32)
