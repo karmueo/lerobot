@@ -6,12 +6,12 @@
 
 ## 1.1 安装训练依赖
 
-~~~bash
+```bash
 # 安装数据读取、训练和 Trackio 所需依赖
 uv sync \
   --locked \
   --extra training
-~~~
+```
 
 首次训练需准备 `ResNet18_Weights.IMAGENET1K_V1`，用于初始化 ACT 的视觉骨干。[训练依赖](../../pyproject.toml) · [ACT 配置](../../src/lerobot/policies/act/configuration_act.py)
 
@@ -24,7 +24,7 @@ uv sync \
 
 把 `act_data` 改为已准备好的数据目录。每卡 batch 为 4，双卡有效 batch 为 8。运行名与输出目录名一致。
 
-~~~bash
+```bash
 # 指定已准备好的数据目录，并为本次运行生成带时间戳的输出路径
 act_data="/path/to/prepared/umi-joints-passed"
 act_run="outputs/train/act_rm75b_joints_$(date +%Y%m%d_%H%M%S_%N)"
@@ -81,7 +81,7 @@ act_train_cmd=(
 CUDA_VISIBLE_DEVICES=0,1 "${act_train_cmd[@]}" 2>&1 |
   # 在终端显示输出，同时写入本次训练的日志文件
   tee "$act_run.log"
-~~~
+```
 
 训练使用单机双卡 DDP。检查点保存在 `$act_run/checkpoints/`。`last` 指向最近一次定期保存或训练结束时保存的检查点，`best` 指向留出集 `eval_loss` 最低的检查点。两个链接可以指向同一个步数目录。保存后会自动清理已无链接引用的受管检查点，启用此选项前生成的旧检查点需另行处理。[训练入口](../../src/lerobot/scripts/lerobot_train.py) · [检查点清理逻辑](../../src/lerobot/common/train_utils.py) · [训练配置](../../src/lerobot/configs/train.py) · [数据集与 Trackio 配置](../../src/lerobot/configs/default.py) · [混合精度配置](../../src/lerobot/configs/accelerator.py)
 
@@ -130,14 +130,14 @@ CUDA_VISIBLE_DEVICES=0,1 "${act_train_cmd[@]}" 2>&1 |
 
 ## 1.3 查看训练曲线
 
-~~~bash
+```bash
 # 打开本地 Trackio 项目仪表盘
 uv run \
   --locked \
   --extra training \
   trackio show \
   --project lerobot
-~~~
+```
 
 在训练机器上用同一用户运行命令，打开终端显示的网址，选择与训练输出目录同名的运行。按训练步数查看总损失 `train/loss`、动作 L1 损失 `train/l1_loss` 和 KL 损失 `train/kld_loss`。
 
@@ -154,7 +154,7 @@ uv run \
 
 保留检查点中的模型权重、处理器、`train_config.json` 和 `split_manifest.json`，并确保配置记录的本地数据路径可读。[关节角评估脚本](../../scripts/eval_act_handumi_joints.py)
 
-~~~bash
+```bash
 # 如果换了终端，取消下一行注释并填入实际训练输出目录
 # act_run="outputs/train/act_rm75b_joints_<时间戳>"
 
@@ -165,7 +165,7 @@ HF_HUB_OFFLINE=1 uv run \
   python -m scripts.eval_act_handumi_joints \
   --checkpoint "$act_run/checkpoints/last" \
   --device cuda:0
-~~~
+```
 
 要评估验证损失最低的检查点，将命令中的 `checkpoints/last` 改为 `checkpoints/best`。
 
