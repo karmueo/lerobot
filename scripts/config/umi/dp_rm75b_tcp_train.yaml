@@ -1,0 +1,57 @@
+# 由 train_dp_handumi_tcp.sh --config_path 启动，按机器编号选卡。
+gpu_ids: [0, 1]
+dataset:
+  # 更换数据时同步修改两项，划分参数应与 meta/handumi_tcp.json 一致。
+  root: data/handumi_data/all/tcp/lerobot_umi_teleop_record_20261210111549
+  repo_id: handumi/lerobot_umi_teleop_record_20261210111549
+  eval_split: 0.1
+  eval_split_strategy: random
+  eval_split_seed: 1000
+  # 确定性缩放在加载时完成，只有训练批次在 GPU 上做颜色增强。
+  image_transforms:
+    enable: true
+    backend: gpu
+    max_num_transforms: 1
+    tfs:
+      color:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          brightness: [0.8, 1.2]
+          contrast: [0.8, 1.2]
+          saturation: [0.9, 1.1]
+policy:
+  type: diffusion
+  # 数据已经在回合首帧坐标系内。使用真实历史，保留七维轴角布局。
+  use_relative_pose: false
+  serial_observation: false
+  n_obs_steps: 2
+  resize_shape: [224, 224]
+  resize_mode: letterbox
+  crop_ratio: 1.0
+  horizon: 16
+  n_action_steps: 8
+  drop_n_last_frames: 7
+  down_dims: [256, 512, 1024]
+  noise_scheduler_type: DDPM
+  num_train_timesteps: 100
+  optimizer_lr: 1.0e-4
+  device: cuda
+  push_to_hub: false
+seed: 1000
+# 每卡 128，双卡有效批量为 256。
+batch_size: 128
+num_workers: 4
+eval_steps: 500
+eval_seed: 1000
+ema:
+  type: warmup
+eval_use_ema: true
+save_freq: 2000
+log_freq: 200
+env_eval_freq: 0
+keep_best_and_last: true
+trackio:
+  enable: true
+job_name: dp_rm75b_tcp
+steps: 19466

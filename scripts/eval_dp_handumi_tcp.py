@@ -44,6 +44,7 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.sampler import EpisodeAwareSampler
 from lerobot.export.package import file_hash, load_policy, load_processors, read_json, write_json
 from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
+from lerobot.transforms.image_resize import LetterboxImageTransform
 from lerobot.utils.random_utils import seeded_context
 from lerobot.utils.umi_evaluation import (
     action_errors as action_errors,
@@ -250,7 +251,12 @@ def evaluate(checkpoint: Path, output_dir: Path, device: str, num_workers: int) 
             root=root,
             episodes=episodes,
             delta_timestamps=delta,
-            image_transforms=None,
+            # 与训练验证集一致，在组批前缩小原图。处理器收到目标尺寸时不会二次插值。
+            image_transforms=(
+                LetterboxImageTransform(cfg.resize_shape)
+                if cfg.resize_mode == "letterbox" and cfg.resize_shape is not None
+                else None
+            ),
             video_backend=dataset_cfg.get("video_backend", "torchcodec"),
             return_uint8=True,
             depth_output_unit=dataset_cfg.get("depth_output_unit", "mm"),
