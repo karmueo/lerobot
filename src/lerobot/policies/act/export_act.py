@@ -71,9 +71,11 @@ def make_export_modules(policy):
     if len({tuple(feature.shape) for feature in config.image_features.values()}) > 1:
         raise ValueError("ACT export requires identical image feature shapes")
     device = next(policy.parameters()).device
-    inputs = {"state": torch.zeros(1, *config.robot_state_feature.shape, device=device)}
+    # 导出图由调用方传入完整历史，避免跨请求隐式保存状态。
+    shape = (1, config.n_obs_steps) if config.n_obs_steps > 1 else (1,)
+    inputs = {"state": torch.zeros(*shape, *config.robot_state_feature.shape, device=device)}
     for index, feature in enumerate(config.image_features.values()):
-        inputs[f"image_{index}"] = torch.zeros(1, *feature.shape, device=device)
+        inputs[f"image_{index}"] = torch.zeros(*shape, *feature.shape, device=device)
     if config.env_state_feature:
-        inputs["environment_state"] = torch.zeros(1, *config.env_state_feature.shape, device=device)
+        inputs["environment_state"] = torch.zeros(*shape, *config.env_state_feature.shape, device=device)
     return {"policy": (ACTExportModule(policy).eval(), tuple(inputs.values()), list(inputs), "actions")}

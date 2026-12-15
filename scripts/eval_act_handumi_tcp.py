@@ -178,7 +178,10 @@ def evaluate(
     mapping = dataset.absolute_to_relative_idx
     if mapping is None:
         raise ValueError("Evaluation dataset lacks index mapping")
-    windows = build_windows(meta.episodes, episodes, mapping, n_obs_steps=1, n_action_steps=cfg.chunk_size)
+    # 完整评估窗口须包含真实历史帧。
+    windows = build_windows(
+        meta.episodes, episodes, mapping, n_obs_steps=cfg.n_obs_steps, n_action_steps=cfg.chunk_size
+    )
     loss = evaluate_l1(
         policy,
         make_loader(dataset, batch_size=32, num_workers=num_workers, device=device),

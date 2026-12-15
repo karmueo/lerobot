@@ -62,6 +62,13 @@ def prediction_horizon(cfg: Any) -> int:
     return cfg.chunk_size if isinstance(cfg, ACTConfig) else cfg.horizon
 
 
+def prediction_history_steps(cfg: Any, full_horizon: bool) -> int:
+    """只有 DP 的完整序列包含历史动作，ACT 的观测历史不占用输出步数。"""
+    if not full_horizon or isinstance(cfg, ACTConfig):
+        return 0
+    return cfg.n_obs_steps - 1
+
+
 def finite_array(value: Any, shape: tuple[int, ...], name: str) -> np.ndarray:
     """检查物理量形状和有限性，禁止 NaN 隐藏于图表或误差统计中。"""
     array = np.asarray(value, dtype=np.float64)
@@ -160,11 +167,13 @@ def prepare_observation(path: Path, record: dict[str, Any], cfg: Any, pre: Any) 
         ).unsqueeze(0),
         key: torch.stack(images).unsqueeze(0),
     }
-    if isinstance(cfg, ACTConfig):
+    # 仅单帧 ACT 去除时间维，多帧模型保留转换时的全部历史。
+    single_act = isinstance(cfg, ACTConfig) and cfg.n_obs_steps == 1
+    if single_act:
         raw = {key: value[:, -1] for key, value in raw.items()}
     prepared = pre(raw)
     expected = torch.tensor(record["observation.state.normalized"], dtype=torch.float32)
-    if isinstance(cfg, ACTConfig):
+    if single_act:
         expected = expected[-1]
     if not torch.allclose(prepared["observation.state"].detach().cpu()[0], expected, atol=1e-5, rtol=1e-5):
         raise ValueError(f"{path}: reconstructed normalization disagrees with cached state")
@@ -225,16 +234,13 @@ def predict_record(
         raise ValueError(f"{path}: unexpected action shape {tuple(action.shape)}")
     xyz = positions_in_base(action, record["base_from_episode_start_tcp"])
     distances = np.linalg.norm(xyz - np.asarray(record["target.position.base"]), axis=1)
+    start_offset = -prediction_history_steps(policy.config, full_horizon)
     return {
         "episode_id": record["episode_id"],
         "request_id": record["request_id"],
         "seed": seed,
         "sequence_mode": "full_horizon" if full_horizon else "action_chunk",
-        "time_offsets": list(
-            range(1 - policy.config.n_obs_steps, 1 - policy.config.n_obs_steps + expected_steps)
-        )
-        if full_horizon
-        else list(range(expected_steps)),
+        "time_offsets": list(range(start_offset, start_offset + expected_steps)),
         "current_base_m": np.asarray(record["base_from_current_tcp"])[:3, 3].tolist(),
         "actions_episode_start_tcp": action.cpu().tolist(),
         "tcp_base_m": xyz.tolist(),
@@ -501,7 +507,7 @@ def evaluate(
         "predicted_steps_per_observation": prediction_horizon(policy.config)
         if full_horizon
         else policy.config.n_action_steps,
-        "history_steps_per_observation": policy.config.n_obs_steps - 1 if full_horizon else 0,
+        "history_steps_per_observation": prediction_history_steps(policy.config, full_horizon),
         "sequence_note": (
             "ACT full chunk starts at the current observation (offset 0)."
             if isinstance(policy.config, ACTConfig)

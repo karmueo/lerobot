@@ -1,4 +1,4 @@
-"""验证 ACT 的 YAML 启动、双窗口指标及 RM75B 单帧处理。"""
+"""验证 ACT 的 YAML 启动、双窗口指标及 RM75B 观测窗口处理。"""
 
 import json
 import subprocess
@@ -30,14 +30,20 @@ SCRIPT = REPO / "scripts/train_act_handumi_tcp.sh"
 
 
 @pytest.mark.parametrize("equals", [False, True])
-def test_yaml_launcher(tmp_path: Path, training_capture: tuple[Path, dict[str, str]], equals: bool) -> None:
+def test_yaml_launcher(tmp_path: Path, training_capture: tuple[Path, dict[str, str]], equals: bool) -> None:  # noqa: F811
     """真实 shell 从仓库外读取带空格路径，GPU 顺序及 YAML 参数均交给公共启动器。"""
-    cfg = draccus.parse(TrainPipelineConfig, config_path=CONFIG, args=[])
-    assert isinstance(cfg.policy, ACTConfig)
-    assert cfg.policy.chunk_size == 50 and cfg.policy.n_action_steps == 10
-    assert cfg.batch_size == 32 and cfg.gpu_ids == [0, 1]
+    # 同时覆盖默认单帧和双帧启动，不改写仓库中的训练配置。
     config = tmp_path / "act training.yaml"
-    config.write_bytes(CONFIG.read_bytes())
+    data = yaml.safe_load(CONFIG.read_text())
+    steps = 2 if equals else 1
+    if steps > 1:
+        data["policy"]["n_obs_steps"] = steps
+    config.write_text(yaml.safe_dump(data))
+    cfg = draccus.parse(TrainPipelineConfig, config_path=config, args=[])
+    assert isinstance(cfg.policy, ACTConfig)
+    assert cfg.policy.n_obs_steps == steps
+    assert cfg.policy.chunk_size == 50 and cfg.policy.n_action_steps == 10
+    assert cfg.batch_size == 128 and cfg.gpu_ids == [0, 1]
     capture, environment = training_capture
     environment["CUDA_VISIBLE_DEVICES"] = "1"
     args = [f"--config_path={config.name}"] if equals else ["--config_path", config.name]
@@ -133,11 +139,13 @@ def test_training_image_crop() -> None:
     assert actual.max() == 0
 
 
-def test_act_rm75b_roundtrip(tmp_path: Path) -> None:
-    """使用真实保存处理器验证单帧选择、MEAN_STD、图像处理和10/50步坐标前缀。"""
+@pytest.mark.parametrize("steps", [1, 2])
+def test_act_rm75b_roundtrip(tmp_path: Path, steps: int) -> None:
+    """使用真实保存处理器验证历史帧选择、MEAN_STD、图像处理和10/50步坐标前缀。"""
     checkpoint = tmp_path / "checkpoint"
     cfg = ACTConfig(
         device="cpu",
+        n_obs_steps=steps,
         chunk_size=50,
         n_action_steps=10,
         input_features={
@@ -174,21 +182,25 @@ def test_act_rm75b_roundtrip(tmp_path: Path) -> None:
         Image.new("RGB", (1920, 1080), (255, 0, 0)).save(source.parent / name)
     adapted = tmp_path / "adapted"
     summary = convert_runs(tmp_path / "raw", adapted, checkpoint, config_path=training)
-    assert summary["state_shape"] == [1, 7] and summary["padded_observations"] == 0
+    assert summary["state_shape"] == [steps, 7] and summary["padded_observations"] == 0
     assert summary["effective_policy"]["type"] == "act"
     item = discover_runs(adapted, cfg)[0]["records"][0]
     record = item["record"]
-    assert record["history"]["source_indices"] == [1]
+    assert record["history"]["source_indices"] == list(range(2 - steps, 2))
     calls = []
 
     def predict(batch: dict) -> torch.Tensor:
         calls.append(batch)
-        assert batch["observation.state"].shape == (1, 7)
-        assert batch["observation.images.front"].shape == (1, 3, 134, 240)
-        expected_state = (torch.tensor([1, 0, 0, np.pi / 2, 0, 0, 0.2]) - torch.arange(7)) / 2
-        torch.testing.assert_close(batch["observation.state"][0], expected_state)
-        assert batch["observation.images.front"][0, 0].mean() > 0.99
-        assert batch["observation.images.front"][0, 1:].max() < 0.01
+        # 单帧省略时间维，两帧按采集顺序归一化，输出时间偏移不变。
+        shape = (1,) if steps == 1 else (1, steps)
+        assert batch["observation.state"].shape == (*shape, 7)
+        assert batch["observation.images.front"].shape == (*shape, 3, 134, 240)
+        states = torch.tensor([[0, 0, 0, 0, 0, 0, 0.9], [1, 0, 0, np.pi / 2, 0, 0, 0.2]])
+        expected = (states[-steps:] - torch.arange(7)) / 2
+        torch.testing.assert_close(batch["observation.state"].reshape(steps, 7), expected)
+        images = batch["observation.images.front"].reshape(steps, 3, 134, 240)
+        assert images[:, 0].mean() > 0.99
+        assert images[:, 1:].max() < 0.01
         return torch.zeros(1, 50, 7)
 
     policy = SimpleNamespace(config=cfg, reset=lambda: None, predict_action_chunk=predict)

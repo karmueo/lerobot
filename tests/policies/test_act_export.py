@@ -20,13 +20,15 @@ from lerobot.policies.act.processor_act import make_act_pre_post_processors
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 
-def test_act_export_roundtrip(tmp_path):
+@pytest.mark.parametrize("steps", [1, 2])
+def test_act_export_roundtrip(tmp_path, steps: int) -> None:
     """比较原生推理、包装及 ONNX 完整动作块，验证包不依赖原检查点。"""
     torch.manual_seed(42)
     source, output = tmp_path / "checkpoint", tmp_path / "export"
     image_key = "observation.images.front"
     cfg = ACTConfig(
         device="cpu",
+        n_obs_steps=steps,
         input_features={
             OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(7,)),
             image_key: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64)),
@@ -63,7 +65,9 @@ def test_act_export_roundtrip(tmp_path):
     assert manifest["policy_type"] == "act" and manifest["action_slice"] == [0, 2]
     native = load_policy(source, "cpu")
     pre, post = load_processors(source, native.config, "cpu")
-    raw = {OBS_STATE: torch.randn(1, 7), image_key: torch.rand(1, 3, 64, 64)}
+    # 多帧导出接口要求调用方按时间顺序提供完整观测窗口。
+    shape = (1, steps) if steps > 1 else (1,)
+    raw = {OBS_STATE: torch.randn(*shape, 7), image_key: torch.rand(*shape, 3, 64, 64)}
     with torch.inference_mode():
         expected = post(native.predict_action_chunk(pre(dict(raw))).clone())
         modules = make_export_modules(native)

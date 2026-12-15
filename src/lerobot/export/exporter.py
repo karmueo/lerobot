@@ -100,8 +100,10 @@ def export_policy(cfg: ExportConfig) -> Path:
     is_act = isinstance(policy.config, ACTConfig)
     modules = make_act_export_modules(policy) if is_act else make_diffusion_export_modules(policy)
     # 在写任何产物前确认保存的处理器与模型内部维度兼容。
+    # 只有单帧 ACT 的输入省略时间维。
+    history = () if is_act and policy.config.n_obs_steps == 1 else (policy.config.n_obs_steps,)
     raw = {
-        name: torch.zeros(1, *(() if is_act else (policy.config.n_obs_steps,)), *feature.shape)
+        name: torch.zeros(1, *history, *feature.shape)
         for name, feature in policy.config.input_features.items()
     }
     rename = next(

@@ -37,6 +37,7 @@ from torchvision.ops.misc import FrozenBatchNorm2d
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
 
 from ..pretrained import PreTrainedPolicy
+from ..utils import populate_queues
 from .configuration_act import ACTConfig
 
 
@@ -93,12 +94,41 @@ class ACTPolicy(PreTrainedPolicy):
             },
         ]
 
-    def reset(self):
+    def reset(self) -> None:
         """This should be called whenever the environment is reset."""
+        # 每个回合独立维护历史，首帧由 populate_queues 左侧补齐。
+        self._queues: dict[str, deque[Tensor]] = {
+            key: deque(maxlen=self.config.n_obs_steps) for key in self.config.input_features or {}
+        }
         if self.config.temporal_ensemble_coeff is not None:
             self.temporal_ensembler.reset()
         else:
-            self._action_queue = deque([], maxlen=self.config.n_action_steps)
+            self._action_queue: deque[Tensor] = deque(maxlen=self.config.n_action_steps)
+
+    def _observe(self, batch: dict[str, Tensor], *, cache_only: bool = False) -> dict[str, Tensor]:
+        """接受单步观测或完整窗口。显式窗口独立计算，避免离线样本串帧。"""
+        steps = self.config.n_obs_steps
+        if steps == 1:
+            return batch
+        features = self.config.input_features
+        assert features is not None
+        # 首个特征决定输入格式，其他模态必须同为 [B,...] 或 [B,T,...]。
+        first_key, first_feature = next(iter(features.items()))
+        has_history = batch[first_key].ndim == len(first_feature.shape) + 2
+        leading_dims = 2 if has_history else 1
+        for key, feature in features.items():
+            value = batch[key]
+            expected_ndim = leading_dims + len(feature.shape)
+            if value.ndim != expected_ndim or (has_history and value.shape[1] != steps):
+                raise ValueError(f"{key}: expected one observation or a window of {steps} steps")
+        if has_history:
+            return batch
+        # 缓存独立副本，防止调用方重复写入同一个采集缓冲区。
+        populate_queues(self._queues, {key: batch[key].clone() for key in features})
+        if cache_only:
+            return batch
+        history = {key: torch.stack(list(queue), dim=1) for key, queue in self._queues.items()}
+        return {**batch, **history}
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor]) -> Tensor:
@@ -123,12 +153,16 @@ class ACTPolicy(PreTrainedPolicy):
             # `self.model.forward` returns a (batch_size, n_action_steps, action_dim) tensor, but the queue
             # effectively has shape (n_action_steps, batch_size, *), hence the transpose.
             self._action_queue.extend(actions.transpose(0, 1))
+        elif self.config.n_obs_steps > 1:
+            # 动作出队时仅缓存本帧，等下次预测再拼接高分辨率图像。
+            self._observe(batch, cache_only=True)
         return self._action_queue.popleft()
 
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
-        """Predict a chunk of actions given environment observations."""
+        """单帧调用会推进历史；传入 [B,T,...] 时直接使用显式窗口。"""
         self.eval()
+        batch = self._observe(batch)
 
         if self.config.image_features:
             batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
@@ -371,6 +405,10 @@ class ACT(nn.Module):
         if self.config.image_features:
             self.encoder_cam_feat_pos_embed = ACTSinusoidalPositionEmbedding2d(config.dim_model // 2)
 
+        # 同一时刻的状态和所有相机共享时间编码，单帧模型保持原权重结构。
+        if config.n_obs_steps > 1:
+            self.time_embed = nn.Embedding(config.n_obs_steps, config.dim_model)
+
         # Transformer decoder.
         # Learnable positional embedding for the transformer's decoder (in the style of DETR object queries).
         self.decoder_pos_embed = nn.Embedding(config.chunk_size, config.dim_model)
@@ -389,11 +427,12 @@ class ACT(nn.Module):
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, tuple[Tensor, Tensor] | tuple[None, None]]:
         """A forward pass through the Action Chunking Transformer (with optional VAE encoder).
 
+        多帧时，所有观测在批次维之后增加长度为 n_obs_steps 的时间维。
         `batch` should have the following structure:
         {
             [robot_state_feature] (optional): (B, state_dim) batch of robot states.
 
-            [image_features]: (B, n_cameras, C, H, W) batch of images.
+            [image_features]: list of (B, C, H, W) images, one per camera.
                 AND/OR
             [env_state_feature]: (B, env_dim) batch of environment states.
 
@@ -410,7 +449,9 @@ class ACT(nn.Module):
                 "actions must be provided when using the variational objective in training mode."
             )
 
-        batch_size = batch[OBS_IMAGES][0].shape[0] if OBS_IMAGES in batch else batch[OBS_ENV_STATE].shape[0]
+        observation = batch[OBS_IMAGES][0] if OBS_IMAGES in batch else batch[OBS_ENV_STATE]
+        batch_size = observation.shape[0]
+        steps = self.config.n_obs_steps
 
         # Prepare the latent for input to the transformer encoder.
         if self.config.use_vae and ACTION in batch and self.training:
@@ -419,7 +460,9 @@ class ACT(nn.Module):
                 self.vae_encoder_cls_embed.weight, "1 d -> b 1 d", b=batch_size
             )  # (B, 1, D)
             if self.config.robot_state_feature:
-                robot_state_embed = self.vae_encoder_robot_state_input_proj(batch[OBS_STATE])
+                # VAE 后验以当前状态和未来动作作为条件，历史观测交给策略编码器。
+                current = batch[OBS_STATE][:, -1] if steps > 1 else batch[OBS_STATE]
+                robot_state_embed = self.vae_encoder_robot_state_input_proj(current)
                 robot_state_embed = robot_state_embed.unsqueeze(1)  # (B, 1, D)
             action_embed = self.vae_encoder_action_input_proj(batch[ACTION])  # (B, S, D)
 
@@ -439,7 +482,7 @@ class ACT(nn.Module):
             cls_joint_is_pad = torch.full(
                 (batch_size, 2 if self.config.robot_state_feature else 1),
                 False,
-                device=batch[OBS_STATE].device,
+                device=observation.device,
             )
             key_padding_mask = torch.cat(
                 [cls_joint_is_pad, batch["action_is_pad"]], axis=1
@@ -465,39 +508,41 @@ class ACT(nn.Module):
             # Match the weights' dtype so a half-precision model (or its ONNX export) runs end to end.
             latent_sample = torch.zeros(
                 [batch_size, self.config.latent_dim], dtype=self.encoder_latent_input_proj.weight.dtype
-            ).to(batch[OBS_STATE].device)
+            ).to(observation.device)
 
-        # Prepare transformer encoder inputs.
-        encoder_in_tokens = [self.encoder_latent_input_proj(latent_sample)]
-        encoder_in_pos_embed = list(self.encoder_1d_feature_pos_embed.weight.unsqueeze(1))
-        # Robot state token.
+        # 各模态组织为 [序列长度, 批次, 隐藏维]，位置编码在批次间共享。
+        tokens = [self.encoder_latent_input_proj(latent_sample).unsqueeze(0)]
+        positions = self.encoder_1d_feature_pos_embed.weight[:, None, :]
+        pos = [positions[:1]]
+        time = self.time_embed.weight[:, None, :] if steps > 1 else None
+
+        def append_state(state: Tensor, projection: nn.Linear) -> None:
+            """为每一帧状态叠加模态位置和时间位置。"""
+            feature = projection(state)
+            index = len(tokens)
+            tokens.append(feature.transpose(0, 1) if steps > 1 else feature.unsqueeze(0))
+            base = positions[index : index + 1]
+            pos.append(base + time if time is not None else base)
+
         if self.config.robot_state_feature:
-            encoder_in_tokens.append(self.encoder_robot_state_input_proj(batch[OBS_STATE]))
-        # Environment state token.
+            append_state(batch[OBS_STATE], self.encoder_robot_state_input_proj)
         if self.config.env_state_feature:
-            encoder_in_tokens.append(self.encoder_env_state_input_proj(batch[OBS_ENV_STATE]))
+            append_state(batch[OBS_ENV_STATE], self.encoder_env_state_input_proj)
 
         if self.config.image_features:
-            # For a list of images, the H and W may vary but H*W is constant.
-            # NOTE: If modifying this section, verify on MPS devices that
-            # gradients remain stable (no explosions or NaNs).
             for img in batch[OBS_IMAGES]:
-                cam_features = self.backbone(img)["feature_map"]
-                cam_pos_embed = self.encoder_cam_feat_pos_embed(cam_features).to(dtype=cam_features.dtype)
-                cam_features = self.encoder_img_feat_input_proj(cam_features)
+                # 合并批次和时间维共享 ResNet，随后恢复帧顺序并保留每个空间位置。
+                features = self.backbone(img.flatten(0, 1) if steps > 1 else img)["feature_map"]
+                spatial = self.encoder_cam_feat_pos_embed(features).to(dtype=features.dtype)
+                features = self.encoder_img_feat_input_proj(features)
+                tokens.append(einops.rearrange(features, "(b t) c h w -> (t h w) b c", t=steps))
+                spatial = einops.rearrange(spatial, "1 c h w -> 1 (h w) c")
+                if time is not None:
+                    spatial = spatial + time
+                pos.append(spatial.reshape(-1, 1, self.config.dim_model))
 
-                # Rearrange features to (sequence, batch, dim).
-                cam_features = einops.rearrange(cam_features, "b c h w -> (h w) b c")
-                cam_pos_embed = einops.rearrange(cam_pos_embed, "b c h w -> (h w) b c")
-
-                # Extend immediately instead of accumulating and concatenating
-                # Convert to list to extend properly
-                encoder_in_tokens.extend(list(cam_features))
-                encoder_in_pos_embed.extend(list(cam_pos_embed))
-
-        # Stack all tokens along the sequence dimension.
-        encoder_in_tokens = torch.stack(encoder_in_tokens, axis=0)
-        encoder_in_pos_embed = torch.stack(encoder_in_pos_embed, axis=0)
+        encoder_in_tokens = torch.cat(tokens)
+        encoder_in_pos_embed = torch.cat(pos)
 
         # Forward pass through the transformer modules.
         encoder_out = self.encoder(encoder_in_tokens, pos_embed=encoder_in_pos_embed)
@@ -544,6 +589,7 @@ class ACTEncoder(nn.Module):
 class ACTEncoderLayer(nn.Module):
     def __init__(self, config: ACTConfig):
         super().__init__()
+        self.need_weights = config.n_obs_steps == 1
         self.self_attn = nn.MultiheadAttention(config.dim_model, config.n_heads, dropout=config.dropout)
 
         # Feed forward layers.
@@ -564,7 +610,8 @@ class ACTEncoderLayer(nn.Module):
         if self.pre_norm:
             x = self.norm1(x)
         q = k = x if pos_embed is None else x + pos_embed
-        x = self.self_attn(q, k, value=x, key_padding_mask=key_padding_mask)
+        # 多帧高分辨率输入避免显式构造平方规模的注意力权重矩阵。
+        x = self.self_attn(q, k, value=x, key_padding_mask=key_padding_mask, need_weights=self.need_weights)
         x = x[0]  # note: [0] to select just the output, not the attention weights
         x = skip + self.dropout1(x)
         if self.pre_norm:
