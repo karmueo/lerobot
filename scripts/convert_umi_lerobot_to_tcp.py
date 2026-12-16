@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
 from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -57,7 +58,10 @@ TCP = "observation.actual_tcp"
 VALID = "observation.tcp_valid"
 STATE = "observation.state"
 ACTION = "action"
+DEFAULT_WORKERS = 32
 Stats = dict[str, dict[str, np.ndarray]]
+# 源分片路径、行组编号、预期行组总数和回合元数据。
+EpisodeJob = tuple[Path, int, int, dict]
 
 
 def _features(features: dict[str, dict]) -> dict[str, dict]:
@@ -139,16 +143,11 @@ def _image_stats(images: pa.ChunkedArray, shape: tuple[int, ...]) -> dict[str, n
 
 def _write_episode(meta: LeRobotDatasetMetadata, row: dict, table: pa.Table, schema: pa.Schema) -> Stats:
     """校验原始回合边界，删去末行观测并重建全局索引和逐回合统计量。"""
-    episode, start = meta.total_episodes, meta.total_frames
-    # 每个已写回合恰好删除一行，故源起点等于新起点加已写回合数。
-    if (
-        row["episode_index"] != episode
-        or row["dataset_from_index"] != start + episode
-        or row["dataset_to_index"] != start + episode + len(table)
-        or row["length"] != len(table)
-        or len(table) < 2
-    ):
-        raise ValueError("回合索引或长度异常，至少需要两帧")
+    episode = row["episode_index"]
+    # 每个先前回合恰好删除一行，输出起点无需依赖其他线程的完成顺序。
+    start = row["dataset_from_index"] - episode
+    if len(table) != row["length"]:
+        raise ValueError("回合长度与行组不匹配")
     frames: np.ndarray = np.arange(len(table), dtype=np.int64)
     _check(table["episode_index"].to_numpy() != episode, "回合编号不匹配")
     _check(table["index"].to_numpy() != frames + start + episode, "全局索引不连续")
@@ -181,48 +180,81 @@ def _write_episode(meta: LeRobotDatasetMetadata, row: dict, table: pa.Table, sch
     path = meta.root / meta.data_path.format(chunk_index=chunk, file_index=file)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_table_one_row_group_per_episode(pa.Table.from_pydict(columns, schema=schema), path)
-    meta.save_episode(
-        episode,
-        n,
-        row["tasks"],
-        stats,
-        {
-            "data/chunk_index": chunk,
-            "data/file_index": file,
-            "dataset_from_index": start,
-            "dataset_to_index": start + n,
-        },
-    )
     return stats
 
 
-def _write_data(
-    source: Path, data_path: str, rows: list[dict], meta: LeRobotDatasetMetadata, train: set[int]
-) -> list[Stats]:
-    """按回合行组读取共享分片，避免将全部原始图像载入内存。"""
-    schema = get_hf_features_from_features(meta.features).arrow_schema
-    training = []
+def _plan_episode_jobs(source: Path, data_path: str, rows: list[dict]) -> list[EpisodeJob]:
+    """按源分片定位行组，提交线程前校验所有回合，避免重复编号导致并发写入同一文件。"""
 
     def path_for(row: dict) -> Path:
         return source / data_path.format(
             chunk_index=row["data/chunk_index"], file_index=row["data/file_index"]
         )
 
-    with tqdm(total=len(rows), unit="回合", desc="转换 TCP") as progress:
-        for path, group in groupby(rows, path_for):
-            group_rows = list(group)
+    jobs: list[EpisodeJob] = []
+    offset = 0
+    for path, group in groupby(rows, path_for):
+        group_rows = list(group)
+        for i, row in enumerate(group_rows):
+            episode = len(jobs)
+            if (
+                row["episode_index"] != episode
+                or row["dataset_from_index"] != offset
+                or row["dataset_to_index"] != offset + row["length"]
+                or row["length"] < 2
+            ):
+                raise ValueError(f"{path} 回合 {episode}：回合索引或长度异常，至少需要两帧")
+            jobs.append((path, i, len(group_rows), row))
+            offset += row["length"]
+    return jobs
+
+
+def _write_data(
+    source: Path,
+    data_path: str,
+    rows: list[dict],
+    meta: LeRobotDatasetMetadata,
+    train: set[int],
+    workers: int,
+) -> list[Stats]:
+    """并行转换独立回合分片，主线程按源顺序提交元数据。"""
+    schema = get_hf_features_from_features(meta.features).arrow_schema
+    jobs = _plan_episode_jobs(source, data_path, rows)
+    training: list[Stats] = []
+
+    def write_one(job: EpisodeJob) -> Stats:
+        """在线程内读取行组，只返回统计量，避免排队的任务占用图像内存。"""
+        path, index, count, row = job
+        try:
             with pq.ParquetFile(path) as parquet:
-                if parquet.num_row_groups != len(group_rows):
-                    raise ValueError(f"{path} 需要每回合一个行组")
-                for i, row in enumerate(group_rows):
-                    episode = row["episode_index"]
-                    try:
-                        stats = _write_episode(meta, row, parquet.read_row_group(i), schema)
-                    except (ValueError, TypeError, IndexError, KeyError, cv2.error) as exc:
-                        raise ValueError(f"{path} 回合 {episode}：{exc}") from exc
-                    if episode in train:
-                        training.append({STATE: stats[STATE], ACTION: stats[ACTION]})
-                    progress.update()
+                if parquet.num_row_groups != count:
+                    raise ValueError("需要每回合一个行组")
+                table = parquet.read_row_group(index, use_threads=False)
+            return _write_episode(meta, row, table, schema)
+        except (ValueError, TypeError, IndexError, KeyError, cv2.error) as exc:
+            raise ValueError(f"{path} 回合 {row['episode_index']}：{exc}") from exc
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="umi-tcp") as pool:
+        results = pool.map(write_one, jobs)
+        for episode, stats in enumerate(tqdm(results, total=len(rows), unit="回合", desc="转换 TCP")):
+            row = rows[episode]
+            n = row["length"] - 1
+            start = meta.total_frames
+            chunk, file = divmod(episode, meta.chunks_size)
+            meta.save_episode(
+                episode,
+                n,
+                row["tasks"],
+                stats,
+                {
+                    "data/chunk_index": chunk,
+                    "data/file_index": file,
+                    "dataset_from_index": start,
+                    "dataset_to_index": start + n,
+                },
+            )
+            if episode in train:
+                training.append({STATE: stats[STATE], ACTION: stats[ACTION]})
     return training
 
 
@@ -230,11 +262,14 @@ def convert(
     source: Path,
     output: Path | None = None,
     *,
+    workers: int = DEFAULT_WORKERS,
     eval_split: float = 0.1,
     eval_split_strategy: Literal["random", "tail"] = "random",
     eval_split_seed: int = 1000,
 ) -> Path:
     """在独立临时目录构建训练集，全部验证通过后无覆盖发布。"""
+    if workers < 1:
+        raise ValueError("--workers 必须为正整数")
     require_package("datasets", extra="dataset")
     require_package("av", extra="dataset")
     source = source.expanduser().resolve(strict=True)
@@ -271,7 +306,7 @@ def convert(
         )
         try:
             meta.save_episode_tasks(tasks.index.tolist())
-            training = _write_data(source, info.data_path, rows, meta, set(train))
+            training = _write_data(source, info.data_path, rows, meta, set(train), workers)
         finally:
             meta.finalize()
         if meta.total_frames != info.total_frames - len(rows) or meta.total_episodes != len(rows):
@@ -330,6 +365,9 @@ def main() -> None:
     )
     parser.add_argument("source", type=Path, help="RM75B LeRobot 关节数据集目录")
     parser.add_argument("--output", type=Path, help="输出目录，省略时在源目录名后追加 _tcp")
+    parser.add_argument(
+        "--workers", type=int, default=DEFAULT_WORKERS, help="并行转换回合的线程数，设为 1 时串行处理"
+    )
     parser.add_argument("--eval-split", type=float, default=0.1, help="每个任务的验证回合比例")
     parser.add_argument(
         "--eval-split-strategy", choices=("random", "tail"), default="random", help="划分方式"

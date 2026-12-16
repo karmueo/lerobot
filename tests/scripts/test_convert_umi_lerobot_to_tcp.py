@@ -86,6 +86,26 @@ def _recording(tmp_path: Path, fault: str = "") -> Path:
     return root
 
 
+def test_workers_match_serial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """同一分片的回合并行转换后，数据、回合顺序和统计量应与单线程一致。"""
+    source = _recording(tmp_path)
+    serial = tcp.convert(source, tmp_path / "serial", workers=1)
+    monkeypatch.setattr(sys, "argv", ["convert", str(source), "--workers", "2"])
+    tcp.main()
+    parallel = tmp_path / "source_tcp"
+    for directory in ("data", "meta/episodes"):
+        assert pq.read_table(serial / directory).equals(pq.read_table(parallel / directory))
+    for filename in ("meta/stats.json", "meta/handumi_tcp.json"):
+        assert json.loads((serial / filename).read_text()) == json.loads((parallel / filename).read_text())
+
+
+@pytest.mark.parametrize("workers", [0, -1])
+def test_invalid_workers(tmp_path: Path, workers: int) -> None:
+    """非法并行度应在读取源数据前被拒绝。"""
+    with pytest.raises(ValueError, match="--workers 必须为正整数"):
+        tcp.convert(tmp_path, workers=workers)
+
+
 @pytest.mark.parametrize("merged", [True, False])
 def test_convert_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, merged: bool) -> None:
     """首帧归零、夹爪独立，最后一个动作来自本回合末行。"""

@@ -6,7 +6,7 @@
 - [2 数据转换](#sec-2)
   - [2.1 原始采集数据转换为 LeRobot 关节数据集](#sec-2-1)
   - [2.2 转换为相对回合起始 TCP 数据集](#sec-2-2)
-  - [2.3 转换已合并的 merged_pick 数据集](#sec-2-3)
+  - [2.3 转换已合并的抓取数据集](#sec-2-3)
   - [2.4 检查转换结果](#sec-2-4)
 - [3 训练](#sec-3)
   - [3.1 从头多卡训练](#sec-3-1)
@@ -22,7 +22,7 @@
 在仓库根目录用 Bash 操作。本文使用 RM75B 的夹爪抓取中心 TCP，训练 Diffusion Policy（DP）根据前一帧和当前帧的右腕图像、实测位姿和夹爪开度，预测回合起始坐标系中的目标位姿与开度。
 
 - 有原始记录时，从[原始采集数据转换](#sec-2-1)开始。
-- 已有单份关节数据集时，直接[转换 TCP](#sec-2-2)。已有 `merged_pick` 时，直接看[合并数据转换](#sec-2-3)。
+- 已有单份关节数据集时，直接[转换 TCP](#sec-2-2)。已有合并的抓取数据集时，直接看[合并数据转换](#sec-2-3)。
 - 已有七维 TCP 数据集时，先[核对输出](#sec-2-4)，再选择[新训](#sec-3-1)或[微调](#sec-3-2)。
 
 <a id="sec-1"></a>
@@ -150,6 +150,8 @@ uv sync \
 
 ## 2 数据转换
 
+执行前，请将命令中的 `<…>` 整体替换为实际路径。使用默认输出目录时，省略 `--output` 及其参数。
+
 两个转换步骤都要求输出目录尚不存在，且位于输入目录之外。保留原分辨率图像会占用磁盘空间，完整抓放示例的中间数据约 13 GiB，另为 TCP 数据预留至少同等空间。已存在的目录可核对后复用。
 
 <a id="sec-2-1"></a>
@@ -161,8 +163,8 @@ uv sync \
 ```bash
 # 将指定录制转换为完整抓放任务的 LeRobot v3.0 关节数据集
 uv run --no-sync python scripts/convert_umi_record_to_lerobot.py \
-  data/handumi_data/raw/umi_teleop_record_20261210111549 \
-  --output data/handumi_data/all/pick_and_place/lerobot_umi_teleop_record_20261210111549 \
+  <原始采集数据目录> \
+  --output <关节数据集输出目录，默认在同级创建 lerobot_<源目录名>> \
   --stage full \
   --action-source future_state
 ```
@@ -221,8 +223,9 @@ uv run --no-sync python scripts/convert_umi_record_to_lerobot.py \
 ```bash
 # 将完整抓放数据转换到每个回合首帧的 TCP 坐标系
 uv run --no-sync python scripts/convert_umi_lerobot_to_tcp.py \
-  data/handumi_data/all/pick_and_place/lerobot_umi_teleop_record_20261210111549 \
-  --output data/handumi_data/all/tcp/lerobot_umi_teleop_record_20261210111549
+  <LeRobot 格式的关节数据集目录> \
+  --output <TCP 数据集输出目录，默认在同级创建 <源目录名>_tcp> \
+  --workers 32
 ```
 
 <a id="table-6"></a>
@@ -233,6 +236,7 @@ uv run --no-sync python scripts/convert_umi_lerobot_to_tcp.py \
 | --- | --- | --- | --- |
 | `source` | 指定关节数据集 | 输入目录 | 必填位置参数，RM75B、LeRobot v3.0、30 FPS、内嵌右腕图像，需有单份或合并来源记录 |
 | `--output` | 保存七维 TCP 数据集 | 输出目录 | 默认在同级创建 `<源目录名>_tcp` |
+| `--workers` | 并行转换回合的线程数 | 输入值 | 正整数，默认 `32`，设为 `1` 时串行处理。内存不足时调小 |
 | `--eval-split` | 按任务留出完整回合 | 输入值 | 默认 `0.1`，范围 `[0, 1)`，每个任务向上取整。须保留训练回合，本文训练还要求有验证回合 |
 | `--eval-split-strategy` | 选择留出方式 | 输入值 | 默认 `random` 随机划分，`tail` 留出每个任务尾部回合 |
 | `--eval-split-seed` | 固定随机划分 | 输入值 | 默认整数 `1000`，仅随机划分使用 |
@@ -246,24 +250,24 @@ uv run --no-sync python scripts/convert_umi_lerobot_to_tcp.py \
 
 <a id="sec-2-3"></a>
 
-### 2.3 转换已合并的 merged_pick 数据集
+### 2.3 转换已合并的抓取数据集
 
-仅训练抓取时可直接使用已有的 `merged_pick`。检查 `meta/handumi_merge.json` 中 `action_source` 为 `future_state`。每段抓取都用自身首帧作为起点。[合并脚本](../../scripts/merge_umi_lerobot.py)
+仅训练抓取时可直接使用已合并的抓取关节数据集。检查 `meta/handumi_merge.json` 中 `action_source` 为 `future_state`。每段抓取都用自身首帧作为起点。[合并脚本](../../scripts/merge_umi_lerobot.py)
 
 ```bash
 # 将已合并的抓取回合转换为独立的 TCP 数据集
 uv run --no-sync python scripts/convert_umi_lerobot_to_tcp.py \
-  data/handumi_data/all/merged_pick \
-  --output data/handumi_data/all/tcp/merged_pick
+  <已合并的 LeRobot 格式抓取关节数据集目录> \
+  --output <TCP 数据集输出目录，默认在同级创建 <源目录名>_tcp>
 ```
 
-参数见[表 6](#table-6)。训练前将所用 YAML 的 `dataset.root` 改为 `data/handumi_data/all/tcp/merged_pick`，`dataset.repo_id` 改为 `handumi/merged_pick`。
+参数见[表 6](#table-6)。训练前将所用 YAML 的 `dataset.root` 改为 `<合并抓取数据转换后的 TCP 数据集目录>`，`dataset.repo_id` 改为 `handumi/<TCP 数据集输出目录名>`。
 
 <a id="sec-2-4"></a>
 
 ### 2.4 检查转换结果
 
-按源数据和默认[划分规则](../../src/lerobot/datasets/factory.py)推算，完整转换应得到以下数量。实际结果以转换终端输出和 `meta/handumi_tcp.json` 为准。
+下表列出两份示例数据集按默认[划分规则](../../src/lerobot/datasets/factory.py)推算的转换结果。实际结果以转换终端输出和 `meta/handumi_tcp.json` 为准。
 
 <a id="table-7"></a>
 
@@ -272,7 +276,7 @@ uv run --no-sync python scripts/convert_umi_lerobot_to_tcp.py \
 | **数据集** | **回合** | **输入帧** | **输出帧** | **训练回合** | **验证回合** |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 完整抓放 | 107 | 56,033 | 55,926 | 96 | 11 |
-| merged_pick | 159 | 46,090 | 45,931 | 143 | 16 |
+| 合并抓取 | 159 | 46,090 | 45,931 | 143 | 16 |
 
 - 在 `meta/info.json` 确认状态和动作均为 `float32[7]`，`observation.images.right_wrist` 为 `image[1080,1920,3]`。原始 JPEG 保存在 Parquet 内，转换时不缩放。
 - 在 `meta/fastumi.json` 确认 `pose_frame=episode_start_tcp`、`tcp_definition=gripper_grasp_center`、`action_time_reference=actual_tcp[t+1]`，状态和动作布局均为 `xyz_rotvec_gripper`。
