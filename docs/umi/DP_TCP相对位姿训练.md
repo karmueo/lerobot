@@ -290,9 +290,13 @@ uv run --no-sync python scripts/convert_umi_lerobot_to_tcp.py \
 
 ### 3.1 从头多卡训练
 
-打开[新训 YAML](../../scripts/config/umi/dp_rm75b_tcp_train.yaml)，核对 `gpu_ids`、`dataset.root` 和 `dataset.repo_id`。默认使用第 2.2 节的完整抓放数据。只训练抓取时按[第 2.3 节](#sec-2-3)修改路径和标识。
+打开[新训 YAML](../../scripts/config/umi/dp_rm75b_tcp_train.yaml)，核对 `gpu_ids`，将 `dataset.root` 设为[第 2.2 节](#sec-2-2)输出的 TCP 数据集目录，将 `dataset.repo_id` 设为 `handumi/<TCP 数据集输出目录名>`。只训练抓取时按[第 2.3 节](#sec-2-3)修改路径和标识。
 
-保持 `policy.use_relative_pose: false` 和 `policy.serial_observation: false`。模型使用真实的前一帧和当前帧，回合起点缺少历史时重复首帧。加载时把图像等比缩放至 224×126，再上下各补 49 像素黑边。训练批次另做颜色增强。[加载器](../../src/lerobot/datasets/factory.py) · [等比缩放](../../src/lerobot/transforms/image_resize.py) · [DP 配置](../../src/lerobot/policies/diffusion/configuration_diffusion.py)
+保持 `policy.use_relative_pose: false` 和 `policy.serial_observation: false`。模型使用真实的前一帧和当前帧，回合起点缺少历史时重复首帧。新训时将 1080×1920 的图像等比缩放至 180×320（高×宽），保留 16:9 画幅，无需补黑边。微调从检查点继承缩放设置。训练批次另做颜色增强。[加载器](../../src/lerobot/datasets/factory.py) · [等比缩放](../../src/lerobot/transforms/image_resize.py) · [DP 配置](../../src/lerobot/policies/diffusion/configuration_diffusion.py)
+
+**新训前检查缓存空间。** 新训 YAML 开启了[图像缓存](../../src/lerobot/datasets/image_cache.py)。首次运行会在训练和验证划分前缓存全部 RGB 帧，后续运行可复用。缓存只保存缩放结果，随机颜色增强仍在训练时执行。
+
+每份缓存约需 `总帧数 × RGB 相机数 × 3 × 高 × 宽 × 4` 字节。以 45,931 帧、180×320 为例，单相机约需 29.6 GiB，双相机约需 59.1 GiB。更换数据或缩放尺寸可能生成新的缓存文件。空间不足时构建会报错，可将 YAML 中的 `dataset.image_cache.enable` 设为 `false`，或用 `dataset.image_cache.root` 指向其他磁盘。
 
 ```bash
 # 按新训 YAML 在两张 GPU 上启动 DDP 训练
@@ -309,7 +313,7 @@ bash scripts/train_dp_handumi_tcp.sh \
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
 | `--config_path` | 读取 YAML，支持空格或等号传值 | 输入文件 | 默认未指定。本文使用 `.yaml` 或 `.yml`，禁止混用目录参数、配方或实验变量 |
-| 数据集目录（位置参数） | 使用脚本内置双卡配方 | 输入目录 | 无 YAML 时必填。内置配方未启用本流程的 224×224 缩放 |
+| 数据集目录（位置参数） | 使用脚本内置双卡配方 | 输入目录 | 无 YAML 时必填。内置配方未启用本流程的 180×320 缩放 |
 | `--recipe` | 选择内置配方 | 行为控制 | 仅目录模式可用，默认 `regularized`，可选 `baseline` |
 | `TRAINING_RECIPE_VARIANT` | 控制基线对照实验 | 环境变量 | 默认为空，仅 `baseline` 支持 `small_only` 或 `color_only` |
 | `-h`、`--help` | 显示用法后退出 | 标准输出 | 默认关闭，传入启用 |
@@ -321,12 +325,16 @@ bash scripts/train_dp_handumi_tcp.sh \
 | **支持的参数／配置项** | **参数作用** | **输入/输出** | **默认值/支持的值** |
 | --- | --- | --- | --- |
 | `gpu_ids` | 指定机器 GPU 编号，覆盖继承的 `CUDA_VISIBLE_DEVICES` | 输入值 | 示例 `[0, 1]`，可改为 `[0]` 或其他不重复的非负整数列表。省略时保留可见设备并启动两进程 |
-| `dataset.root` | 定位 TCP 数据 | 输入目录 | 示例为仓库根目录下的相对路径，也可填绝对路径。省略时按数据集标识查找缓存或 Hub |
-| `dataset.repo_id` | 标识数据集 | 输入值 | 必填，本文使用 `handumi/<输出目录名>` |
+| `dataset.root` | 定位 TCP 数据 | 输入目录 | 填写 `<TCP 数据集目录>`，相对路径以仓库根目录为基准。省略时按数据集标识查找缓存或 Hub |
+| `dataset.repo_id` | 标识数据集 | 输入值 | 必填，本文使用 `handumi/<TCP 数据集输出目录名>` |
 | `dataset.eval_split` | 留出验证回合 | 输入值 | 框架默认 `0`，示例 `0.1`，启用验证时须大于 0 且小于 1 |
 | `dataset.eval_split_strategy` | 选择回合划分方式 | 输入值 | 框架默认 `tail`，示例 `random` |
 | `dataset.eval_split_seed` | 固定随机划分 | 输入值 | 默认整数 `1000` |
-| `batch_size` | 每卡每批样本数 | 输入值 | 默认 8，示例 128，正整数。显存不足时调小 |
+| `dataset.image_cache.enable` | 缓存等比缩放后的 RGB 帧 | 输入值 | 默认 `false`，新训 YAML 显式开启，微调默认关闭 |
+| `dataset.image_cache.root` | 存放图像缓存 | 输出目录 | 默认 `outputs/cache/images`，可改到空间充足的本地磁盘 |
+| `dataset.image_cache.num_workers` | 构建缓存的线程数 | 输入值 | 默认 32，正整数，独立于数据加载进程数 |
+| `accelerator.mixed_precision` | 设置混合精度 | 输入值 | 新训使用 `bf16`，微调默认关闭。GPU 不支持 BF16 时可设为 `"no"` |
+| `batch_size` | 每卡每批样本数 | 输入值 | 默认 8，新训每卡 256（双卡共 512），微调每卡 128（双卡共 256）。显存不足时调小 |
 | `num_workers` | 每个训练进程的数据加载进程数 | 输入值 | 默认 4，非负整数，0 表示主进程读取 |
 | `steps` | 训练总步数 | 输入值 | 默认 100000，新训 19466，微调 5000，正整数 |
 | `policy.optimizer_lr` | 设置策略预设的学习率 | 输入值 | DP 默认 `1e-4`，微调示例 `1e-5`，正数 |
@@ -347,7 +355,7 @@ bash scripts/train_dp_handumi_tcp.sh \
 | `policy.use_relative_pose` | 额外启用当前帧相对变换 | 行为控制 | 布尔值，本流程保持默认 `false` |
 | `policy.serial_observation` | 重复当前观测 | 行为控制 | 布尔值，本流程保持默认 `false` |
 | `policy.n_obs_steps` | 输入观测帧数 | 输入值 | 默认 2，正整数 |
-| `policy.resize_shape` | 设置模型图像尺寸 | 输入值 | 默认不缩放，示例 `[224, 224]`，按高、宽传正整数 |
+| `policy.resize_shape` | 设置模型图像尺寸 | 输入值 | 默认不缩放，新训 `[180, 320]`，微调继承检查点设置，按高、宽传正整数 |
 | `policy.resize_mode` | 选择图像几何变换 | 输入值 | 默认 `stretch`，示例 `letterbox` |
 | `policy.crop_ratio` | 缩放后裁剪比例 | 输入值 | 范围 `(0, 1]`，默认 1.0 保留整图 |
 | `policy.horizon` | 预测动作序列长度 | 输入值 | 默认 64，本文评估要求 16 |
@@ -379,7 +387,7 @@ bash scripts/train_dp_handumi_tcp.sh \
 
 ### 3.2 微调已有模型
 
-打开[微调 YAML](../../scripts/config/umi/dp_rm75b_tcp_finetune.yaml)，将 `policy.path` 中的 `<时间戳>` 替换为实际目录名。选择本流程保存的 `checkpoints/best/pretrained_model_ema`，保留配置、权重和处理器文件。若换数据，同步修改[表 9](#table-9)中的路径、标识和划分设置。
+打开[微调 YAML](../../scripts/config/umi/dp_rm75b_tcp_finetune.yaml)，将 `policy.path` 设为 `<训练输出目录>/checkpoints/best/pretrained_model_ema`，保留配置、权重和处理器文件。若换数据，同步修改[表 9](#table-9)中的路径、标识和划分设置。
 
 只使用相机键、标定、七维布局、下一帧动作时序和双帧预处理都一致的检查点。微调继承原模型配置，使用当前数据的统计量和新优化器，从第 0 步开始。[配置加载](../../src/lerobot/configs/parser.py) · [训练处理器](../../src/lerobot/scripts/lerobot_train.py)
 
@@ -445,7 +453,7 @@ uv run --no-sync trackio show \
 
 ### 3.4 查看训练结果及检查点
 
-新训目录为 `outputs/train/dp_rm75b_tcp_<时间戳>/`，微调目录为 `outputs/train/dp_rm75b_tcp_finetune_<时间戳>/`。记录终端输出的实际路径，后续评估使用相同目录。[保存逻辑](../../src/lerobot/common/train_utils.py)
+记录新训或微调时终端显示的 `--output_dir`，下文用 `<训练输出目录>` 表示。[保存逻辑](../../src/lerobot/common/train_utils.py)
 
 - `checkpoints/best` 指向留出损失最低的检查点，首次成功验证后才会出现。
 - `checkpoints/last` 指向最新定期或最终检查点。两个链接可能指向同一步。
@@ -459,15 +467,15 @@ uv run --no-sync trackio show \
 
 ### 4.1 运行离线评估
 
-将下方两个 `<时间戳>` 替换为同一次新训的实际时间戳。评估微调模型时，同时将两个路径中的任务名改为 `dp_rm75b_tcp_finetune`。选择独立的新输出目录，避免覆盖已有结果。
+将 `<训练输出目录>` 替换为待评估模型所在的新训或微调输出目录。为评估结果选择独立的新输出目录，避免覆盖已有结果。
 
 检查训练数据仍在原路径，`meta/fastumi.json` 可读。本文要求七维动作、`use_relative_pose=false`、16 步预测、8 步执行、DDPM 训练和推理各 100 步。双帧配置下，每个验证回合至少需要 16 行才能抽取 8 个不同的完整执行窗口。[评估入口](../../scripts/eval_dp_handumi_tcp.py) · [窗口选择](../../src/lerobot/utils/umi_evaluation.py)
 
 ```bash
 # 按检查点保存的验证回合清单评估最佳 EMA 权重
 uv run --no-sync python scripts/eval_dp_handumi_tcp.py \
-  --checkpoint "outputs/train/dp_rm75b_tcp_<时间戳>/checkpoints/best" \
-  --output-dir "outputs/eval/dp_rm75b_tcp_<时间戳>" \
+  --checkpoint "<训练输出目录>/checkpoints/best" \
+  --output-dir "<评估结果输出目录>" \
   --device cuda:0
 ```
 

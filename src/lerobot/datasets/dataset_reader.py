@@ -24,6 +24,7 @@ import datasets
 import torch
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT
+from lerobot.transforms.image_resize import LetterboxImageTransform
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .feature_utils import (
@@ -31,6 +32,7 @@ from .feature_utils import (
     get_delta_indices,
     get_hf_features_from_features,
 )
+from .image_cache import ImageCache
 from .io_utils import (
     hf_transform_to_torch,
     load_nested_dataset,
@@ -153,6 +155,8 @@ class DatasetReader(BaseDatasetReader):
         self._tolerance_s = tolerance_s
         self._video_backend = video_backend
         self.set_image_transforms(image_transforms)
+        self.image_cache: ImageCache | None = None
+        self._mapped_images: torch.Tensor | None = None
         self._return_uint8 = return_uint8
         self._depth_output_unit = depth_output_unit
 
@@ -388,6 +392,10 @@ class DatasetReader(BaseDatasetReader):
             for i, rel in enumerate(rel_per_item)
         ]
 
+    def __getstate__(self) -> dict[str, object]:
+        """spawn 只传递缓存路径，避免将整份映射复制到共享内存。"""
+        return {**self.__dict__, "_mapped_images": None}
+
     def _query_hf_dataset(self, query_indices_per_item: list[dict[str, list[int]] | None]) -> list[dict]:
         """Tabular columns to gather for each requested item, as one ``{key: stacked tensor}`` dict.
 
@@ -500,7 +508,14 @@ class DatasetReader(BaseDatasetReader):
         n = len(indices)
 
         # Batched tabular gather: one Arrow read for all base rows.
-        base = hf_dataset[indices]
+        cache = self.image_cache
+        # 调用方可在运行时更换或清除图像变换，此时恢复原始图像读取。
+        if cache is not None and (
+            not isinstance(self._image_transforms, LetterboxImageTransform)
+            or self._image_transforms.size != cache.size
+        ):
+            cache = None
+        base = hf_dataset.remove_columns(list(cache.keys))[indices] if cache else hf_dataset[indices]
         items: list[dict] = [{key: base[key][i] for key in base} for i in range(n)]
         ep_idxs = [int(items[i]["episode_index"]) for i in range(n)]
         abs_idxs = [int(items[i]["index"]) for i in range(n)]
@@ -512,6 +527,19 @@ class DatasetReader(BaseDatasetReader):
             for i in range(n):
                 query_indices_per_item[i], padding = self._get_query_indices(abs_idxs[i], ep_idxs[i])
                 items[i].update(padding)
+        if cache is not None:
+            if self._mapped_images is None:
+                self._mapped_images = cache.open()
+            # 窗口已按回合边界补齐，直接使用绝对帧号，避免划分后的相对索引错位。
+            for item, idx, query in zip(items, abs_idxs, query_indices_per_item, strict=True):
+                for camera, key in enumerate(cache.keys):
+                    window = query.pop(key, None) if query is not None else None
+                    if window is None:
+                        item[key] = self._mapped_images[idx, camera].clone()
+                    else:
+                        item[key] = torch.stack([self._mapped_images[j, camera] for j in window])
+
+        if self.delta_indices is not None:
             for i, tabular in enumerate(self._query_hf_dataset(query_indices_per_item)):
                 items[i].update(tabular)
 

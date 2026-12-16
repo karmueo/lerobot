@@ -223,10 +223,18 @@ def test_training_and_finetuning_yaml(tmp_path: Path, monkeypatch: pytest.Monkey
         transform = make_dataset_image_transforms(cfg, training=False)
         frames = torch.stack([torch.full((3, 18, 32), v, dtype=torch.uint8) for v in (0, 255)])
         images = transform(frames)
-        assert images.shape == (2, 3, 224, 224)
-        assert images[0].max() == 0 and images[1, :, 112, 112].min() == 1
-        assert images[1, :, 0, :].max() == 0
+        # 新训和继承检查点的微调都保留 16:9 画幅，白色帧边缘不应出现黑边。
+        assert cfg.policy.resize_mode == "letterbox"
+        assert images.shape == (2, 3, 180, 320)
+        torch.testing.assert_close(images[0], torch.zeros_like(images[0]))
+        torch.testing.assert_close(images[1], torch.ones_like(images[1]))
         if name == "train":
+            assert cfg.batch_size == 256
+            assert cfg.accelerator.mixed_precision == "bf16"
+            assert cfg.dataset.image_cache.enable
             cfg.policy.save_pretrained(model)
         else:
             assert cfg.policy.pretrained_path == model
+            assert cfg.batch_size == 128
+            assert cfg.accelerator.mixed_precision == "no"
+            assert not cfg.dataset.image_cache.enable

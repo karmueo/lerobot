@@ -30,6 +30,8 @@ from lerobot.transforms.image_resize import LetterboxImageTransform
 from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_IMAGE, OBS_PREFIX, OBS_STATE, REWARD
 
 from .dataset_metadata import LeRobotDatasetMetadata
+from .dataset_reader import DatasetReader
+from .image_cache import prepare_image_cache
 from .lerobot_dataset import LeRobotDataset
 from .multi_dataset import MultiLeRobotDataset
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
@@ -237,7 +239,37 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
             for stats_type, stats in IMAGENET_STATS.items():
                 dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
+    if cfg.dataset.image_cache.enable:
+        _attach_image_cache(cfg, dataset, image_transforms)
     return dataset
+
+
+def _attach_image_cache(
+    cfg: TrainPipelineConfig,
+    dataset: LeRobotDataset | StreamingLeRobotDataset,
+    image_transforms: Callable[[torch.Tensor], torch.Tensor] | None,
+) -> None:
+    """在划分前为完整数据集生成缓存，训练和验证共用绝对帧号。"""
+    if cfg.dataset.streaming or not isinstance(image_transforms, LetterboxImageTransform):
+        logger.info("Skipping image cache: requires non-streaming letterbox resizing")
+        return
+    if not isinstance(dataset, LeRobotDataset) or not isinstance(dataset.reader, DatasetReader):
+        logger.info("Skipping image cache: unsupported dataset storage format")
+        return
+
+    # 只缓存三通道相机，单通道和深度图保留原始处理方式。
+    keys = tuple(
+        key
+        for key in dataset.meta.image_keys
+        if key not in dataset.meta.depth_keys and dataset.meta.features[key]["shape"][-1] == 3
+    )
+    if not keys or dataset.num_frames != dataset.meta.total_frames:
+        logger.info("Skipping image cache: requires a complete local RGB image dataset")
+        return
+
+    dataset.reader.image_cache = prepare_image_cache(
+        cfg.dataset.image_cache, dataset.root, dataset.hf_dataset, keys, image_transforms.size
+    )
 
 
 def split_episodes_by_task(
@@ -380,6 +412,13 @@ def make_train_eval_datasets(
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
         storage_options=cfg.dataset.storage_options,
     )
+
+    # 子集只复用确定性几何处理结果，各自的随机增强策略保持不变。
+    reader = getattr(full_dataset, "reader", None)
+    if isinstance(reader, DatasetReader) and reader.image_cache is not None:
+        for subset in (train_dataset, eval_dataset):
+            if isinstance(subset.reader, DatasetReader):
+                subset.reader.image_cache = reader.image_cache
 
     if cfg.dataset.use_imagenet_stats:
         for ds in (train_dataset, eval_dataset):

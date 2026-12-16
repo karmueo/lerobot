@@ -2,11 +2,14 @@
 gpu_ids: [0, 1]
 dataset:
   # 更换数据时同步修改两项，划分参数应与 meta/handumi_tcp.json 一致。
-  root: data/handumi_data/all/tcp/lerobot_umi_teleop_record_20261210111549
-  repo_id: handumi/lerobot_umi_teleop_record_20261210111549
+  root: data/tcp/teleop/pick_v0
+  repo_id: local/pick_v0
   eval_split: 0.1
   eval_split_strategy: random
   eval_split_seed: 1000
+  # 45,931 帧单相机约需 29.6 GiB，空间不足时将 enable 设为 false。
+  image_cache:
+    enable: true
   # 确定性缩放在加载时完成，只有训练批次在 GPU 上做颜色增强。
   image_transforms:
     enable: true
@@ -26,7 +29,8 @@ policy:
   use_relative_pose: false
   serial_observation: false
   n_obs_steps: 2
-  resize_shape: [224, 224]
+  # 按高、宽排列，保留原始 16:9 画幅。
+  resize_shape: [180, 320]
   resize_mode: letterbox
   crop_ratio: 1.0
   horizon: 16
@@ -38,9 +42,10 @@ policy:
   optimizer_lr: 1.0e-4
   device: cuda
   push_to_hub: false
+accelerator:
+  mixed_precision: bf16
 seed: 1000
-# 每卡 128，双卡有效批量为 256。
-batch_size: 128
+batch_size: 256
 num_workers: 4
 eval_steps: 500
 eval_seed: 1000

@@ -30,7 +30,7 @@ import torch
 import yaml
 
 from lerobot.configs.types import FeatureType, PipelineFeatureType, PolicyFeature
-from lerobot.utils.import_utils import is_package_available
+from lerobot.utils.import_utils import _av_available, _datasets_available, is_package_available
 from tests.utils import DEVICE
 
 # On every `draccus.parse()`, draccus rebuilds each dataclass field's help text by
@@ -49,7 +49,8 @@ pytest_plugins = [
     "tests.fixtures.sim_server",
 ]
 
-if is_package_available("datasets"):
+# 数据集夹具导入 lerobot.datasets 时会同时检查 datasets 和 PyAV。
+if _datasets_available and _av_available:
     pytest_plugins += [
         "tests.fixtures.dataset_factories",
         "tests.fixtures.files",

@@ -28,6 +28,20 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class ImageCacheConfig:
+    """本地 RGB 等比缩放缓存，构建线程数与训练加载进程数相互独立。"""
+
+    # 全量浮点图像可能占用大量磁盘，仅在训练配置中显式开启。
+    enable: bool = False
+    root: str = "outputs/cache/images"
+    num_workers: int = 32
+
+    def __post_init__(self) -> None:
+        if self.num_workers < 1:
+            raise ValueError("dataset.image_cache.num_workers must be positive")
+
+
+@dataclass
 class DatasetConfig:
     # You may provide a list of datasets here. `train.py` creates them all and concatenates them. Note: only data
     # keys common between the datasets are kept. Each dataset gets and additional transform that inserts the
@@ -84,6 +98,7 @@ class DatasetConfig:
     eval_split_seed: int = 1000
     # Lance 数据集的连接选项。初始化时移除凭据字段，避免写入日志或配置文件。
     storage_options: dict[str, str] | None = None
+    image_cache: ImageCacheConfig = field(default_factory=ImageCacheConfig)
 
     def __post_init__(self) -> None:
         if self.repo_type not in ("dataset", "bucket"):
