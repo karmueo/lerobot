@@ -80,7 +80,7 @@ def action_errors(reference: torch.Tensor, actual: torch.Tensor, pose_starts: li
     error_metrics(reference, actual)
     a, b = reference.double().cpu(), actual.double().cpu()
     position, rotation = [], []
-    pose_dims = set()
+    pose_dims: set[int] = set()
     for start in pose_starts:
         position.extend(
             ((a[..., start : start + 3] - b[..., start : start + 3]).norm(dim=-1) * 1000).flatten().tolist()
@@ -129,7 +129,7 @@ def load_windows(cfg: ValidationConfig, policy_cfg):
     meta = LeRobotDatasetMetadata(repo_id, root=root)
     # 按原始特征名读取；非空 rename_map 的数据源通过处理器配置反向映射。
     pre_cfg = read_json(cfg.policy_path / "policy_preprocessor.json")
-    rename = next(
+    rename: dict[str, str] = next(
         (
             s["config"].get("rename_map", {})
             for s in pre_cfg["steps"]
@@ -141,7 +141,7 @@ def load_windows(cfg: ValidationConfig, policy_cfg):
     delta = resolve_delta_timestamps(policy_cfg, meta, rename_map=rename)
     dataset = LeRobotDataset(repo_id, root=root, delta_timestamps=delta, video_backend="pyav")
 
-    def decode(index: int):
+    def decode(index: int) -> dict[str, torch.Tensor]:
         item = dataset[index]
         batch = {}
         for key in policy_cfg.input_features:
@@ -152,7 +152,8 @@ def load_windows(cfg: ValidationConfig, policy_cfg):
             batch[source_key] = value.unsqueeze(0)
         return batch
 
-    windows, boundaries, identities = [], [], []
+    windows: list[dict[str, torch.Tensor]] = []
+    boundaries, identities = [], []
     for episode in sorted(meta.episodes, key=lambda row: row["episode_index"]):
         first, last = int(episode["dataset_from_index"]), int(episode["dataset_to_index"])
         low = first + policy_cfg.n_obs_steps - 1
@@ -194,7 +195,7 @@ class DeviceMemoryMonitor:
     def __init__(self, device: str):
         """初始化后台采样器，不改变模型设备或 CUDA 上下文."""
         self.device = device
-        self.samples = []
+        self.samples: list[float] = []
         self.stop_event = threading.Event()
         self.thread = None
 
@@ -348,7 +349,9 @@ def validate_export(cfg: ValidationConfig) -> dict:
         write_json(report_path, report)
     modules = make_export_modules(policy)
     for backend in ["torch_wrapper", *cfg.backends]:
-        runner = session = None
+        # 构造后端失败时，finally 仍可释放已创建的对象。
+        runner = None
+        session: TorchSession | OnnxSession | TensorRTSession | None = None
         try:
             if backend == "torch_wrapper":
                 session = TorchSession(modules)
@@ -359,7 +362,7 @@ def validate_export(cfg: ValidationConfig) -> dict:
                     cfg.export_dir, manifest, cfg.device, backend.removeprefix("tensorrt_")
                 )
             runner = ExportedDiffusion(cfg.export_dir, session, cfg.device, manifest)
-            errors = {"position_mm": [], "rotation_deg": [], "gripper": []}
+            errors: dict[str, list[float]] = {"position_mm": [], "rotation_deg": [], "gripper": []}
             components = []
             observed_ms = []
             for index, raw in enumerate(all_windows):

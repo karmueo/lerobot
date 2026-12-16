@@ -26,6 +26,7 @@ from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig
 from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
 from lerobot.policies.factory import make_pre_post_processors
+from lerobot.processor import NormalizerProcessorStep, UnnormalizerProcessorStep
 
 
 def read_json(path: Path):
@@ -123,7 +124,13 @@ def load_processors(root: Path, cfg: PreTrainedConfig, device: str):
     }
     # 原始 normalizer 在整项统计缺失时会原样返回；导出必须拒绝这种静默退化。
     for pipeline, features in ((pre, cfg.input_features), (post, cfg.output_features)):
-        normalizers = [step for step in pipeline.steps if hasattr(step, "_tensor_stats")]
+        if not features:
+            raise ValueError("Export requires input and output features")
+        normalizers = [
+            step
+            for step in pipeline.steps
+            if isinstance(step, (NormalizerProcessorStep, UnnormalizerProcessorStep))
+        ]
         for name, feature in features.items():
             mode = cfg.normalization_mapping.get(feature.type, NormalizationMode.IDENTITY)
             if mode == NormalizationMode.IDENTITY:

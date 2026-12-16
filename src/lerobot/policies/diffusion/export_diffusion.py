@@ -18,7 +18,7 @@ from torch import Tensor, nn
 
 from lerobot.utils.constants import OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
 
-from .modeling_diffusion import DiffusionModel, DiffusionPolicy
+from .modeling_diffusion import DiffusionConditionalUnet1d, DiffusionModel, DiffusionPolicy
 
 
 class FixedRgbEncoder(nn.Module):
@@ -114,7 +114,11 @@ class DiffusionDenoiser(nn.Module):
 
     def __init__(self, model: DiffusionModel):
         super().__init__()
-        self.unet = getattr(model.unet, "_orig_mod", model.unet)
+        # 编译模型导出时取回原始 U-Net，未编译时直接复用。
+        unet = getattr(model.unet, "_orig_mod", model.unet)
+        if not isinstance(unet, DiffusionConditionalUnet1d):
+            raise TypeError("Expected a DiffusionConditionalUnet1d for export")
+        self.unet = unet
 
     def forward(self, sample: Tensor, timestep: Tensor, global_cond: Tensor) -> Tensor:
         """返回 scheduler 所需预测值，而不是完成去噪后的动作."""

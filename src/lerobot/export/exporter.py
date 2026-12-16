@@ -96,17 +96,21 @@ def export_policy(cfg: ExportConfig) -> Path:
     # ACT 使用 CPU 追踪以规避旧 ONNX 导出器混合 CPU/CUDA 常量折叠；engine 仍在目标 GPU 构建。
     trace_device = "cpu" if read_json(source / "config.json").get("type") == "act" else cfg.device
     policy = load_policy(source, trace_device)
+    # 导出接口需要原始状态和动作维度，缺失时在构造网络样例前报错。
+    inputs_cfg = policy.config.input_features
+    state = policy.config.robot_state_feature
+    action = policy.config.action_feature
+    if not inputs_cfg or state is None or action is None:
+        raise ValueError("Export requires robot state and action features")
+    state_dim, action_dim = state.shape[0], action.shape[0]
     pre, post = load_processors(source, policy.config, trace_device)
     is_act = isinstance(policy.config, ACTConfig)
     modules = make_act_export_modules(policy) if is_act else make_diffusion_export_modules(policy)
     # 在写任何产物前确认保存的处理器与模型内部维度兼容。
     # 只有单帧 ACT 的输入省略时间维。
     history = () if is_act and policy.config.n_obs_steps == 1 else (policy.config.n_obs_steps,)
-    raw = {
-        name: torch.zeros(1, *history, *feature.shape)
-        for name, feature in policy.config.input_features.items()
-    }
-    rename = next(
+    raw = {name: torch.zeros(1, *history, *feature.shape) for name, feature in inputs_cfg.items()}
+    rename: dict[str, str] = next(
         (
             s["config"].get("rename_map", {})
             for s in read_json(source / "policy_preprocessor.json")["steps"]
@@ -128,11 +132,11 @@ def export_policy(cfg: ExportConfig) -> Path:
         torch.zeros(
             1,
             policy.config.n_action_steps,
-            policy.config.action_feature.shape[0] if is_act else policy.config.model_action_dim,
+            action_dim if is_act else policy.config.model_action_dim,
             device=trace_device,
         )
     )
-    if list(restored.shape) != [1, policy.config.n_action_steps, policy.config.action_feature.shape[0]]:
+    if list(restored.shape) != [1, policy.config.n_action_steps, action_dim]:
         raise ValueError("Checkpoint action postprocessor shape mismatch")
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as tmp:
@@ -158,14 +162,10 @@ def export_policy(cfg: ExportConfig) -> Path:
             "cuda": torch.version.cuda,
             "onnx": onnx.__version__,
             "image_features": list(policy.config.image_features),
-            "raw_state_dim": policy.config.robot_state_feature.shape[0],
-            "raw_action_dim": policy.config.action_feature.shape[0],
-            "model_state_dim": policy.config.robot_state_feature.shape[0]
-            if is_act
-            else policy.config.model_state_dim,
-            "model_action_dim": policy.config.action_feature.shape[0]
-            if is_act
-            else policy.config.model_action_dim,
+            "raw_state_dim": state_dim,
+            "raw_action_dim": action_dim,
+            "model_state_dim": state_dim if is_act else policy.config.model_state_dim,
+            "model_action_dim": action_dim if is_act else policy.config.model_action_dim,
             "action_slice": [
                 0 if is_act else policy.config.n_obs_steps - 1,
                 policy.config.n_action_steps
@@ -190,11 +190,12 @@ def export_policy(cfg: ExportConfig) -> Path:
                 )
                 result = module(*inputs)
             onnx.checker.check_model(str(path))
+            engines: dict[str, dict] = {}
             spec = {
                 "onnx": path.name,
                 "inputs": {name: tensor_spec(t) for name, t in zip(names, inputs, strict=True)},
                 "output": {"name": output_name, **tensor_spec(result)},
-                "engines": {},
+                "engines": engines,
             }
             manifest["stages"][stage] = spec
             if cfg.format != "onnx":
@@ -203,7 +204,7 @@ def export_policy(cfg: ExportConfig) -> Path:
                     logging.info("Building %s TensorRT %s", stage, precision)
                     engine_path = root / f"{stage}_{precision}.engine"
                     info = build_engine(path, engine_path, precision, cfg.device, act_safe_fp16=is_act)
-                    spec["engines"][precision] = {"path": engine_path.name, **info}
+                    engines[precision] = {"path": engine_path.name, **info}
         manifest["files"] = {
             p.relative_to(root).as_posix(): file_hash(p) for p in sorted(root.rglob("*")) if p.is_file()
         }
