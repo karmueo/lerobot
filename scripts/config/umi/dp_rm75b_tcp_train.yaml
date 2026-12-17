@@ -1,62 +1,176 @@
-# 由 train_dp_handumi_tcp.sh --config_path 启动，按机器编号选卡。
+# 由 scripts/train_dp_handumi_tcp.sh --config_path 启动（经由 scripts/launch_handumi_training.py 解析）。
+
+# 机器 GPU 编号列表（按 PCI 总线顺序，覆盖外部继承的 CUDA_VISIBLE_DEVICES）；
+# 单个编号启动单卡，多个编号按列表顺序启动 DDP 多卡。
+# 可选值：非空且不重复的非负整数列表（如 [0]、[1]、[0, 1]）；省略/null 时保留可见设备并默认启动 2 进程；
+#       指定本项时 policy.device 不能为 cpu。
 gpu_ids: [0, 1]
+
+# 数据集路径、验证集划分、图像缩放缓存与训练图像增强配置（DatasetConfig）。
 dataset:
-  # 更换数据时同步修改两项，划分参数应与 meta/handumi_tcp.json 一致。
+  # 本地 LeRobot 数据集根目录（相对路径以仓库根目录为基准）；更换数据时需与 repo_id 同步修改。
+  # 可选值：本地目录路径字符串，或 null/省略（默认 null，按 $HF_LEROBOT_HOME/<repo_id> 查找或从 HF Hub 下载；
+  #       streaming=true 时也支持 hf://buckets/<OWNER>/<BUCKET>）。
   root: data/tcp/teleop/pick_v0
+  # 数据集标识符（必填，用于标识本地数据集或 HF Hub 仓库 ID）；更换数据时需与 root 同步修改。
+  # 可选值：非空字符串（例如 local/pick_v0 或 handumi/<目录名>）。
   repo_id: local/pick_v0
+  # 按任务留出完整回合作为离线验证集的比例（每个任务向上取整，划分参数应与数据集 meta/handumi_tcp.json 一致）。
+  # 可选值：[0.0, 1.0) 浮点数；默认 0.0（关闭留出验证）。当 eval_steps > 0 时必须 > 0.0，且需至少保留 1 个训练回合（不支持 streaming=true）。
   eval_split: 0.1
+  # 留出验证回合的划分策略；修改时需与 meta/handumi_tcp.json 保持一致。
+  # 可选值："tail"（默认，按任务留出尾部回合）或 "random"（按任务随机留出，使用 eval_split_seed）。
   eval_split_strategy: random
-  eval_split_seed: 1000
-  # 45,931 帧单相机约需 29.6 GiB，空间不足时将 enable 设为 false。
+  # 随机划分验证回合所用的随机种子（仅 eval_split_strategy: random 时生效，不影响训练随机流）。
+  # 可选值：整数；默认 1000。
+  # eval_split_seed: 1000
+  # 本地 RGB 等比缩放缓存配置（ImageCacheConfig）。首次运行在划分前缓存全部缩放后 RGB 帧以加速加载，颜色增强仍在训练时动态执行。
+  # 注意：约需 总帧数 × 相机数 × 3 × 高 × 宽 × 4 字节（45,931 帧、180×320 单相机约 29.6 GiB）；
+  #       可另配 root（默认 "outputs/cache/images"）和 num_workers（默认 32，正整数）。
   image_cache:
+    # 是否启用本地缩放图像缓存；磁盘空间不足时设为 false 或修改 image_cache.root 到其他磁盘。
+    # 可选值：true / false；框架默认 false。
     enable: true
-  # 确定性缩放在加载时完成，只有训练批次在 GPU 上做颜色增强。
+  # 训练图像数据增强配置（ImageTransformsConfig）；确定性缩放已在加载/缓存阶段完成，增强仅作用于训练集，验证集保持原图。
+  # 可另配：gpu_compile（默认 true，仅 gpu 后端）、gpu_chunk_size（默认 32，正整数或 null，仅 gpu 后端）、random_order（默认 false）。
   image_transforms:
+    # 是否在训练时启用图像随机增强。
+    # 可选值：true / false；默认 false。
     enable: true
+    # 图像增强的执行后端。
+    # 可选值："dataloader"（默认，在 DataLoader CPU 进程中逐样本增强）或 "gpu"（在策略 GPU 上按批次增强，要求 policy.device 不为 cpu）。
     backend: gpu
+    # 每帧（同一样本的历史帧共享参数）最多随机抽样应用的增强项数量。
+    # 可选值：正整数；默认 3（实际取 min(有效增强项数, max_num_transforms)）。
     max_num_transforms: 1
+    # 候选图像增强项字典（键为自定义名称，值为 ImageTransformConfig）；省略时使用框架默认增强集合。
+    # 此处仅启用颜色增强，保持图像与 TCP 位姿的几何对应关系。
     tfs:
+      # 自定义增强项名称（可在 tfs 下定义多个命名项）。
       color:
+        # 从多个增强项中无放回抽样时的相对权重（总和不为 1 时自动归一化，<= 0 则不启用）。
+        # 可选值：浮点数；默认 1.0。
         weight: 1.0
+        # 使用的图像增强算子类名。
+        # 可选值：内置批量算子（Identity、ColorJitter、RandomAffine、RandomRotation、SharpnessJitter、GaussianNoise、
+        #       MotionBlur、GaussianPatchBrightness、RandomShadow、CoarseDropout、GammaCorrection、PlanckianJitter）、
+        #       JPEGCompression 或任意 torchvision.transforms.v2.Transform 子类名；默认 Identity。
         type: ColorJitter
+        # 传递给增强算子构造函数的关键字参数字典（默认 {}）。
         kwargs:
+          # 亮度随机缩放倍率区间（1.0 为原图亮度）。
+          # 可选值：[min, max]（需满足 0 <= min <= max）、单个非负数 b（等价于 [max(0, 1-b), 1+b]）或 null。
           brightness: [0.8, 1.2]
+          # 对比度随机缩放倍率区间（1.0 为原图对比度）。
+          # 可选值：[min, max]（需满足 0 <= min <= max）、单个非负数 c（等价于 [max(0, 1-c), 1+c]）或 null。
           contrast: [0.8, 1.2]
+          # 饱和度随机缩放倍率区间（1.0 为原图饱和度；ColorJitter 另支持 hue，范围 [-0.5, 0.5]）。
+          # 可选值：[min, max]（需满足 0 <= min <= max）、单个非负数 s（等价于 [max(0, 1-s), 1+s]）或 null。
           saturation: [0.9, 1.1]
+
+# 策略模型架构、时序窗口、图像预处理及优化器预设配置（DiffusionConfig / PreTrainedConfig）。
 policy:
+  # 策略类型标识（从头训练时指定 type；微调已有检查点时改用 policy.path 并移除 type）。
+  # 可选值：已注册策略名（如 diffusion、act、vqbet、tdmpc、pi0、pi05、smolvla、groot 等）。
   type: diffusion
-  # 数据已经在回合首帧坐标系内。使用真实历史，保留七维轴角布局。
-  use_relative_pose: false
+  # 是否在策略内部启用 UMI/FastUMI 风格的 SE(3) 相对位姿变换；本数据已在回合首帧坐标系内并保留 7 维轴角布局，故关闭。
+  # 可选值：true / false；默认 false（开启时可配 relative_pose_state_starts、relative_pose_action_starts、relative_pose_stats_stride）。
+  use_relative_pose: true
+  # 串行部署模式：设为 true 时重复当前停稳观测填满历史窗口，训练/验证/推理均不使用真实历史帧；false 时使用真实历史（首帧不足时重复）。
+  # 可选值：true / false；默认 false。
   serial_observation: false
+  # 输入给策略的观测帧数（当前帧及往前 n_obs_steps - 1 帧，此处为前一帧与当前帧）。
+  # 可选值：正整数（>= 1）；DiffusionConfig 默认 2。
   n_obs_steps: 2
-  # 按高、宽排列，保留原始 16:9 画幅。
+  # 图像预处理目标尺寸，按 [高, 宽]（[H, W]）排列；此处将 1080×1920 保持 16:9 等比缩小至 180×320。
+  # 可选值：[H, W] 正整数二元组，或 null/省略（默认 null，不缩放，使用原图分辨率）。
   resize_shape: [180, 320]
+  # 图像缩放到 resize_shape 时的几何变换模式。
+  # 可选值："stretch"（默认，直接拉伸）或 "letterbox"（归一化前等比缩放并居中补黑边；16:9 到 180×320 无需补边）。
   resize_mode: letterbox
+  # 基于 resize_shape 的裁剪比例（crop_shape = int(resize_shape * crop_ratio)），仅 resize_shape 非空时生效；1.0 表示禁用裁剪。
+  # 可选值：(0.0, 1.0] 浮点数；默认 1.0。
   crop_ratio: 1.0
+  # 扩散模型单次预测的动作序列总长度（时间窗口从最早观测帧开始）。
+  # 可选值：正整数；默认 64。必须能被 2 ** len(down_dims) 整除；离线评估脚本 eval_dp_handumi_tcp.py 要求 16。
   horizon: 16
+  # 每次调用策略推理后在环境中连续执行的动作步数。
+  # 可选值：正整数；默认 32。离线评估脚本 eval_dp_handumi_tcp.py 要求 8。
   n_action_steps: 8
+  # 训练采样时跳过每个回合最后 N 帧作为起点，减少动作窗口末端补齐（不删除原始数据中的帧；经验值 horizon - n_action_steps - n_obs_steps + 1）。
+  # 可选值：非负整数；默认 7。
   drop_n_last_frames: 7
+  # 时序 U-Net 各下采样阶段的通道数；列表长度决定下采样层数（总下采样倍率为 2 ** len(down_dims)）。
+  # 可选值：正整数列表（需保证 horizon 能被 2 ** len(down_dims) 整除）；默认 [512, 1024, 2048]。
   down_dims: [256, 512, 1024]
+  # 扩散模型的噪声调度器类型。
+  # 可选值："DDPM"（默认）或 "DDIM"。
   noise_scheduler_type: DDPM
-  num_train_timesteps: 100
+  # 扩散前向加噪的训练时间步数；未单独设置 num_inference_steps 时推理步数默认沿用此值。
+  # 可选值：正整数；默认 100。
+  num_train_timesteps: 50
+  # 策略预设优化器（Adam）的学习率（当顶层 use_policy_training_preset: true 时生效；微调通常调小如 1.0e-5）。
+  # 可选值：正浮点数；默认 1.0e-4。
   optimizer_lr: 1.0e-4
+  # 策略运行设备；使用 gpu_ids 或 image_transforms.backend: gpu 时不可设为 cpu。
+  # 可选值：null/省略（自动选择）、"cuda"、"cuda:N"、"cpu"、"mps"、"xpu"。
   device: cuda
+  # 训练结束后是否将最终策略上传至 Hugging Face Hub（开启时须配置 policy.repo_id）。
+  # 可选值：true / false；框架默认 true。
   push_to_hub: false
+
+# Hugging Face Accelerate 训练运行时配置（AcceleratorConfig，含混合精度、梯度累积、DDP/FSDP 等）。
 accelerator:
+  # 混合精度训练模式；Ampere 及以上 GPU 推荐 bf16，硬件不支持 BF16 时可改为 "no"。
+  # 可选值："no"（默认，全精度）、"fp16"（自动启用 GradScaler，不支持 cpu）、"bf16"。
   mixed_precision: bf16
-seed: 1000
+
+# 全局训练随机种子（控制模型初始化、数据采样顺序及环境评估随机性）。
+# 可选值：整数 或 null（不固定）。
+seed: null
+# 每张卡（每个训练进程）每步的样本批量大小；当前双卡且梯度累积步数为 1 时全局总 batch 为 256 × 2 = 512。显存不足时调小。
+# 可选值：正整数；框架默认 8。
 batch_size: 256
+# 每个训练进程的 PyTorch DataLoader 工作进程数（0 表示在主进程同步读取）。
+# 可选值：非负整数；默认 4。
 num_workers: 4
+# 每隔多少训练步在留出验证集上计算一次验证损失（> 0 时要求 dataset.eval_split > 0.0）。
+# 可选值：非负整数；默认 0（关闭留出验证）。
 eval_steps: 500
+# 固定留出验证时的随机噪声种子，同时隔离验证前后的训练随机流（分布式进程按 rank 自动偏移）。
+# 可选值：[0, 2**32 - 1] 整数，或 null（默认 null，不固定验证噪声）。
 eval_seed: 1000
+# 可训练策略权重的指数移动平均（EMA）配置（EMAConfig）；省略整个 ema 块则关闭 EMA。
 ema:
+  # EMA 衰减系数调度策略。
+  # 可选值："warmup"（默认推荐，衰减率渐增，另可配 inv_gamma/power/min_decay/max_decay/update_after_step）、
+  #       "constant"（固定衰减率 decay，默认 0.999）、"power"（EDM2 幂函数衰减 sigma_rel，默认 0.1）。
   type: warmup
+# 是否使用 EMA 平滑权重计算验证损失并据此选择最佳检查点（设为 true 时必须启用 ema）。
+# 可选值：true / false；默认 false。
 eval_use_ema: true
+# 定期保存检查点的步数间隔（训练最后一步结束后也会保存；<= 0 时关闭定期保存，仅保留最终检查点）。
+# 可选值：整数；默认 20000。
 save_freq: 2000
+# 记录训练指标（如 loss、lr）的步数间隔（<= 0 时关闭定期日志记录）。
+# 可选值：整数；默认 200。
 log_freq: 200
+# 在仿真环境中运行 rollout 评估奖励/成功率的步数间隔；离线真机数据训练设为 0 关闭（不影响 eval_steps）。
+# 可选值：非负整数；默认 20000（0 表示关闭）。
 env_eval_freq: 0
+# 是否精简保留检查点，仅保留验证损失最低的 best 和最新一次定期/最终的 last（要求 save_checkpoint: true 且 eval_steps > 0）。
+# 可选值：true / false；默认 false。
 keep_best_and_last: true
+# Trackio 实验曲线追踪配置（TrackioConfig），默认记录到 ~/.cache/huggingface/trackio（可用 trackio show --project lerobot 查看）。
+# 另可配：project（默认 "lerobot"）、run_name（默认 "<job_name>-<短ID>"）、space_id、disable_artifact（默认 true）、
+#       resume（"allow"/"must"/"never"）、capture_console（默认 true）。
 trackio:
+  # 是否启用 Trackio 记录训练与验证曲线。
+  # 可选值：true / false；默认 false。
   enable: true
+# 训练任务名称，用于生成输出目录（outputs/train/<job_name>_<时间戳>）和 Trackio 运行名称前缀。
+# 可选值：字符串或 null/省略（省略时由启动器回退为 dp_handumi_tcp_yaml）。
 job_name: dp_rm75b_tcp
+# 总训练优化步数。
+# 可选值：正整数；默认 100000。
 steps: 19466
