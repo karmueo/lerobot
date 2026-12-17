@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import shutil
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,9 +14,11 @@ from pathlib import Path
 import datasets
 import torch
 from filelock import FileLock
+from tqdm import tqdm
 
 from lerobot.configs.default import ImageCacheConfig
 from lerobot.transforms.image_resize import letterbox_image
+from lerobot.utils.utils import inside_slurm
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,8 @@ def _populate(cache: ImageCache, source: datasets.Dataset, workers: int) -> None
     # 每个线程处理互不重叠的行区间，避免在已初始化 CUDA 后派生子进程。
     workers = min(workers, cache.frames)
 
+    progress_lock = threading.Lock()
+
     def fill(worker: int) -> None:
         start = worker * cache.frames // workers
         stop = (worker + 1) * cache.frames // workers
@@ -60,8 +65,20 @@ def _populate(cache: ImageCache, source: datasets.Dataset, workers: int) -> None
                     if image.shape[0] != 3:
                         raise ValueError(f"Expected RGB image for {key}, got {image.shape}")
                     target[indices[row], camera].copy_(letterbox_image(image, cache.size))
+                # 多个线程共用一个计数器，每批写完后再累计实际图片数。
+                with progress_lock:
+                    progress.update(len(batch))
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    # 只有持有文件锁且未命中缓存的进程会进入这里。
+    with (
+        tqdm(
+            total=cache.frames * len(cache.keys),
+            desc="Building image cache",
+            unit="img",
+            disable=inside_slurm(),
+        ) as progress,
+        ThreadPoolExecutor(max_workers=workers) as pool,
+    ):
         list(pool.map(fill, range(workers)))
 
 

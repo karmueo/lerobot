@@ -62,6 +62,20 @@ def test_split_and_history(cache_config: SimpleNamespace) -> None:
             assert torch.equal(ds[0][key], ref[0][key])
 
 
+def test_image_cache_progress(
+    cache_config: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """双相机各写入 15 张图片，复用或关闭缓存时不再显示构建进度。"""
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    make_dataset(cache_config)
+    output = capsys.readouterr().err
+    assert "Building image cache" in output and "30/30" in output
+    make_dataset(cache_config)
+    cache_config.dataset.image_cache.enable = False
+    make_dataset(cache_config)
+    assert "Building image cache" not in capsys.readouterr().err
+
+
 def test_cache_reuse_and_rebuild(cache_config: SimpleNamespace) -> None:
     """相同参数命中，尺寸或源文件变化失效，中断的临时文件不参与读取。"""
     cfg = cache_config
