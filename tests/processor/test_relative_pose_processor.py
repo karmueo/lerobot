@@ -223,6 +223,39 @@ def test_step_transform_features_expands_pose_groups():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("show_progress", [True, False])
+def test_relative_pose_stats_progress(show_progress: bool, capsys: pytest.CaptureFixture[str]) -> None:
+    """九帧隔帧采样得到五个样本，最后一批只有一个样本。"""
+    states = _random_poses(torch.Generator().manual_seed(6), 9).float().numpy()
+    compute_relative_pose_stats(
+        {OBS_STATE: states, ACTION: states, "episode_index": np.zeros(9, dtype=np.int64)},
+        [0],
+        [0, 1],
+        state_pose_starts=[0],
+        batch_size=2,
+        sample_stride=2,
+        show_progress=show_progress,
+    )
+    output = capsys.readouterr().err
+    assert ("SE(3) relative pose stats" in output) == show_progress
+    if show_progress:
+        assert "5/5" in output
+
+
+def test_pose_stats_skip_image_decoding(capsys: pytest.CaptureFixture[str]) -> None:
+    """带自定义变换的数据集也只读数值列，缺失的相机文件不应触发解码。"""
+    datasets = pytest.importorskip("datasets")
+    states = _random_poses(torch.Generator().manual_seed(6), 3).float().numpy()
+    dataset = datasets.Dataset.from_dict(
+        {OBS_STATE: states, ACTION: states, "episode_index": [0] * 3, "camera": ["missing.png"] * 3}
+    ).cast_column("camera", datasets.Image())
+    dataset.set_transform(dict)
+    stats = compute_relative_pose_stats(dataset, [0], [0, 1], state_pose_starts=[0], show_progress=True)
+    assert stats[OBS_STATE]["mean"].shape == (14,)
+    output = capsys.readouterr().err
+    assert output.index("SE(3) relative pose stats (loading)") < output.index("3/3")
+
+
 def test_compute_relative_pose_stats_matches_training_samples():
     datasets = pytest.importorskip("datasets")
     generator = torch.Generator().manual_seed(6)

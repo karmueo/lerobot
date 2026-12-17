@@ -20,6 +20,7 @@ from collections.abc import Sequence
 
 import numpy as np
 import torch
+from tqdm import tqdm
 
 from lerobot.configs import is_depth_map
 from lerobot.processor import RelativeActionsProcessorStep, to_relative_pose
@@ -854,6 +855,7 @@ def compute_relative_pose_stats(
     batch_size: int = 2048,
     sample_stride: int = 1,
     min_range: float = 1e-4,
+    show_progress: bool = False,
 ) -> dict[str, dict[str, np.ndarray]]:
     """在双参考系状态与旋转向量相对动作空间中计算 ``observation.state`` 与 ``action`` 的归一化统计量。
 
@@ -873,6 +875,7 @@ def compute_relative_pose_stats(
         batch_size: 每批处理的样本（当前帧）数，控制内存占用。
         sample_stride: 当前帧的采样步长，大于 1 时只统计部分样本以加速。
         min_range: 统计范围（max - min、分位数区间、std）的下限，用于近常量维度。
+        show_progress: 是否显示统计进度，分布式训练时仅由主进程开启。
 
     Returns:
         ``{"observation.state": stats, "action": stats}``，每项含 min/max/mean/std/count 与分位数。
@@ -882,36 +885,50 @@ def compute_relative_pose_stats(
     if action_pose_starts is None:
         action_pose_starts = state_pose_starts
 
-    # 与训练时一致使用 float32 做位姿转换；RunningQuantileStats 内部仍以 float64 累加
-    all_states = np.asarray(hf_dataset[OBS_STATE], dtype=np.float32)
-    all_actions = np.asarray(hf_dataset[ACTION], dtype=np.float32)
-    episode_indices = np.asarray(hf_dataset["episode_index"])
-    row_start, row_end = _episode_row_bounds(episode_indices)
+    # 在读取数据前显示进度，兼容直接传入列字典的调用方。
+    num_rows = len(hf_dataset) if hasattr(hf_dataset, "select_columns") else len(hf_dataset[OBS_STATE])
+    sample_rows = np.arange(0, num_rows, max(sample_stride, 1))
+    with tqdm(
+        total=len(sample_rows),
+        desc="SE(3) relative pose stats (loading)",
+        unit="sample",
+        disable=not show_progress,
+    ) as progress:
+        # 先投影数值列，避免 HF 自定义变换在读取整列时解码所有相机图像。
+        columns = hf_dataset
+        if hasattr(hf_dataset, "select_columns"):
+            columns = hf_dataset.select_columns([OBS_STATE, ACTION, "episode_index"]).with_format(None)[:]
+        # 与训练时一致使用 float32 做位姿转换；RunningQuantileStats 内部仍以 float64 累加
+        all_states = np.asarray(columns[OBS_STATE], dtype=np.float32)
+        all_actions = np.asarray(columns[ACTION], dtype=np.float32)
+        episode_indices = np.asarray(columns["episode_index"])
+        row_start, row_end = _episode_row_bounds(episode_indices)
 
-    obs_offsets = np.asarray(observation_delta_indices)
-    act_offsets = np.asarray(action_delta_indices)
-    sample_rows = np.arange(0, len(all_states), max(sample_stride, 1))
+        obs_offsets = np.asarray(observation_delta_indices)
+        act_offsets = np.asarray(action_delta_indices)
 
-    state_stats = RunningQuantileStats()
-    action_stats = RunningQuantileStats()
-    for begin in range(0, len(sample_rows), batch_size):
-        rows = sample_rows[begin : begin + batch_size]
-        lower: np.ndarray = row_start[rows, None]
-        upper: np.ndarray = row_end[rows, None] - 1
-        obs_rows = np.clip(rows[:, None] + obs_offsets[None, :], lower, upper)
-        act_rows = np.clip(rows[:, None] + act_offsets[None, :], lower, upper)
+        state_stats = RunningQuantileStats()
+        action_stats = RunningQuantileStats()
+        progress.set_description("SE(3) relative pose stats")
+        for begin in range(0, len(sample_rows), batch_size):
+            rows = sample_rows[begin : begin + batch_size]
+            lower: np.ndarray = row_start[rows, None]
+            upper: np.ndarray = row_end[rows, None] - 1
+            obs_rows = np.clip(rows[:, None] + obs_offsets[None, :], lower, upper)
+            act_rows = np.clip(rows[:, None] + act_offsets[None, :], lower, upper)
 
-        current = torch.from_numpy(all_states[rows])
-        rel_states = dual_reference_state(
-            torch.from_numpy(all_states[obs_rows]),
-            state_pose_starts,
-            [frame for frame, offset in enumerate(observation_delta_indices) if offset == 0],
-        )
-        rel_actions = to_relative_pose(
-            torch.from_numpy(all_actions[act_rows]), current, action_pose_starts, state_pose_starts
-        )
-        state_stats.update(rel_states.reshape(-1, rel_states.shape[-1]).numpy())
-        action_stats.update(rel_actions.reshape(-1, rel_actions.shape[-1]).numpy())
+            current = torch.from_numpy(all_states[rows])
+            rel_states = dual_reference_state(
+                torch.from_numpy(all_states[obs_rows]),
+                state_pose_starts,
+                [frame for frame, offset in enumerate(observation_delta_indices) if offset == 0],
+            )
+            rel_actions = to_relative_pose(
+                torch.from_numpy(all_actions[act_rows]), current, action_pose_starts, state_pose_starts
+            )
+            state_stats.update(rel_states.reshape(-1, rel_states.shape[-1]).numpy())
+            action_stats.update(rel_actions.reshape(-1, rel_actions.shape[-1]).numpy())
+            progress.update(len(rows))
 
     stats = {
         OBS_STATE: _floor_stat_ranges(state_stats.get_statistics(), min_range),

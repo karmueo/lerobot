@@ -632,6 +632,7 @@ def _with_relative_pose_stats(dataset: Any, policy_cfg: Any) -> dict[str, dict[s
         state_pose_starts=list(policy_cfg.relative_pose_state_starts),
         action_pose_starts=policy_cfg.relative_pose_action_starts,
         sample_stride=policy_cfg.relative_pose_stats_stride,
+        show_progress=is_main_process() and not inside_slurm(),
     )
     stats = dict(dataset.meta.stats)
     stats[OBS_STATE] = relative_stats[OBS_STATE]
