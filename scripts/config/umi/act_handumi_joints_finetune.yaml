@@ -1,0 +1,90 @@
+# RM75B 关节角 ACT 微调。使用 scripts/finetune_act_handumi_joints.sh 启动。
+# 按机器 PCI 总线顺序选择 GPU，每张卡启动一个进程，覆盖外部 CUDA_VISIBLE_DEVICES。
+# 可选值：不重复的非负整数列表，如 [0]、[0, 1]，不能为空。默认 null，沿用可见设备并启动两个进程。
+gpu_ids: [0, 1]
+# 指定输出目录 outputs/train/<任务名>_<时间戳> 和 Trackio 运行名称的前缀。
+# 可选值：字符串或 null。默认 null，此时启动器用 dp_handumi_tcp_yaml 命名目录，训练器用 act 命名任务。
+job_name: act_rm75b_joints_finetune
+# 决定是否恢复优化器和训练步数。微调从第 0 步开始，续训请改用 resume_act_handumi_joints.sh。
+# 可选值：true 或 false。默认 false，使用 policy.path 微调时保持 false。
+resume: false
+
+# 指定关节角数据源和验证集划分。更换数据时同步修改 root 和 repo_id。
+# 可选值：数据集配置映射。训练必填，无默认数据集。
+dataset:
+  # 指定本地 LeRobot 数据集目录。启动脚本从仓库根目录解析相对路径。
+  # 可选值：绝对路径、相对路径或 null。默认 null，按 repo_id 查找本地缓存或从 Hub 下载。
+  root: data/handumi_data/umi-joints-passed
+  # 标识训练数据集，用于记录数据来源和核对离线评估的回合清单。
+  # 可选值：非空字符串，如 local/umi-joints-passed 或组织名/数据集名。必填，无默认值。
+  repo_id: local/umi-joints-passed
+  # 选择外部视频的解码器，不影响 Parquet 中的内嵌图像。
+  # 可选值：torchcodec、pyav 或已弃用的 video_reader（等同 pyav）。默认优先使用可加载的 torchcodec，否则用 pyav。
+  video_backend: torchcodec
+  # 按任务留出完整回合用于验证。比例、策略和种子须与计算归一化统计量时一致。
+  # 可选值：[0, 1) 内的浮点数。默认 0，关闭留出验证。启用验证时须大于 0 且至少保留一个训练回合。
+  eval_split: 0.1
+  # 选择各任务中用于验证的回合。
+  # 可选值：tail（末尾回合）或 random（随机抽取）。默认 tail。
+  eval_split_strategy: random
+  # 固定随机划分的回合编号，仅在 eval_split_strategy 为 random 时生效。
+  # 可选值：整数。默认 1000，独立于训练随机种子。
+  eval_split_seed: 1000
+
+# 从检查点继承 ACT 结构、观测帧数和动作块长度，以下字段覆盖原模型设置。
+# 可选值：策略配置映射。框架默认 null，微调时须指定 path。
+policy:
+  # 加载已有模型及处理器。启动前替换 <旧时间戳>，并核对相机键、关节顺序和夹爪维度。
+  # 可选值：本地 pretrained_model 目录或兼容的 Hub 模型 ID。默认未设置，微调必填，不能同时指定 type。
+  path: outputs/train/act_rm75b_joints_<旧时间戳>/checkpoints/best/pretrained_model
+  # 选择策略运行设备。使用 gpu_ids 时保持 cuda，由启动器分配各进程使用的 GPU。
+  # 可选值：null（自动选择）、cuda、cuda:N、cpu、mps 或 xpu。省略时继承检查点，ACT 默认 null。
+  device: cuda
+  # 训练结束后是否上传策略到 Hugging Face Hub。开启时须设置 policy.repo_id。
+  # 可选值：true 或 false。省略时继承检查点，ACT 默认 true。
+  push_to_hub: false
+  # 控制视觉骨干的初始化。完整 ACT 检查点已包含骨干权重，显式设为 null 可跳过 ImageNet 初始化。
+  # 可选值：null 或与骨干匹配的 torchvision 权重名称。省略时继承检查点，ACT 默认 ResNet18_Weights.IMAGENET1K_V1。
+  pretrained_backbone_weights: null
+  # 设置 ACT 预设 AdamW 优化器中除视觉骨干外的参数学习率。
+  # 可选值：非负浮点数。省略时继承检查点，ACT 默认 1.0e-5。
+  optimizer_lr: 1.0e-6
+  # 单独设置视觉骨干网络的学习率。
+  # 可选值：非负浮点数。省略时继承检查点，ACT 默认 1.0e-5。
+  optimizer_lr_backbone: 1.0e-6
+
+# 配置 Accelerate 的训练精度和梯度累积。
+# 可选值：运行时配置映射。默认使用全精度，每个批次更新一次参数。
+accelerator:
+  # 选择混合精度模式。GPU 不支持 bf16 时可改为 "no"。
+  # 可选值："no"（全精度）、"fp16"（不支持 CPU）或 "bf16"。默认 "no"，在 YAML 中保留引号。
+  mixed_precision: bf16
+
+# 每个训练进程每批读取的样本数。当前双卡每次更新共 20 个样本，显存不足时可调小。
+# 可选值：正整数。默认 8。
+batch_size: 10
+# 每个训练进程用于加载数据的工作进程数。
+# 可选值：非负整数。默认 4，设为 0 时在训练进程中同步读取。
+num_workers: 8
+# 设置训练总步数，按优化器更新次数计。
+# 可选值：正整数。默认 100000。
+steps: 8000
+# 每隔多少步计算一次留出回合的验证损失。开启时要求 dataset.eval_split 大于 0。
+# 可选值：非负整数。默认 0，关闭定期验证。
+eval_steps: 1000
+# 设置定期保存检查点的步数间隔。开启保存时，最后一步也会保存。
+# 可选值：整数。默认 20000，非正数关闭定期保存。
+save_freq: 1000
+# 只保留验证损失最低的 best 和最近定期或最终保存的 last。
+# 可选值：true 或 false。默认 false，开启时要求 save_checkpoint 为 true 且 eval_steps 大于 0。
+keep_best_and_last: true
+
+# 配置 Trackio 实验记录和曲线展示。
+# 可选值：Trackio 配置映射。默认关闭记录，项目名为 lerobot。
+trackio:
+  # 控制是否将训练和验证指标写入 Trackio。
+  # 可选值：true 或 false。默认 false。
+  enable: true
+  # 指定 Trackio 项目名，查看曲线时使用相同的 --project 值。
+  # 可选值：非空字符串。默认 lerobot。
+  project: lerobot
