@@ -145,6 +145,54 @@ def test_best_and_last_keep_current_snapshots_and_resume_history(tmp_path):
     assert load_best_checkpoint_state(tmp_path, fourth) == (0.6, 4000, fourth.name)
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_compact_checkpoint_layout_round_trip(tmp_path: Path, shared: bool) -> None:
+    """验证最终目录、续训历史和同一步的去重，更新 best 不应改变 last。"""
+    first = _save_managed_checkpoint(tmp_path, 1000, 0.8, 1000, None, best=True, last=shared)
+    if not shared:
+        _save_managed_checkpoint(tmp_path, 2000, 0.8, 1000, first.name, best=False, last=True)
+    best, last = first.parent / "best", first.parent / "last"
+    train_utils.set_checkpoint_layout(tmp_path, compact=True)
+    assert set(first.parent.iterdir()) == {best, last}
+    assert not best.is_symlink()
+    assert last.is_symlink() == shared
+    expected = "1000" if shared else "2000"
+    assert (last / "model.txt").read_text() == expected
+    train_utils.set_checkpoint_layout(tmp_path, compact=False)
+    assert load_best_checkpoint_state(tmp_path, last) == (0.8, 1000, first.name)
+    _save_managed_checkpoint(tmp_path, 3000, 0.7, 3000, first.name, best=True, last=False)
+    assert (last / "model.txt").read_text() == expected
+
+
+def test_resume_shared_checkpoint_rejects_external_best(tmp_path: Path) -> None:
+    """恢复 last 时不可根据 best 的外部目标在其他运行目录创建链接。"""
+    other = _save_managed_checkpoint(tmp_path / "other", 1000, 0.8, 1000, None, best=True, last=False)
+    root = tmp_path / CHECKPOINTS_DIR
+    root.mkdir()
+    (root / "best").symlink_to(other)
+    (root / "last").symlink_to("best")
+
+    with pytest.raises(ValueError, match="best"):
+        train_utils.set_checkpoint_layout(tmp_path, compact=False)
+    assert not (other.parent / "last").is_symlink()
+
+
+def test_shared_checkpoint_compaction_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """收起共享目录失败后，原链接仍应可用，重试和重复收起均不应损坏目录。"""
+    first = _save_managed_checkpoint(tmp_path, 1000, 0.8, 1000, None, best=True, last=True)
+    best, last = first.parent / "best", first.parent / "last"
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", MagicMock(side_effect=OSError("模拟重命名失败")))
+        with pytest.raises(OSError, match="模拟重命名失败"):
+            train_utils.set_checkpoint_layout(tmp_path, compact=True)
+    assert best.resolve() == last.resolve() == first
+
+    train_utils.set_checkpoint_layout(tmp_path, compact=True)
+    train_utils.set_checkpoint_layout(tmp_path, compact=True)
+    assert last.resolve() == best
+    assert (last / "model.txt").read_text() == "1000"
+
+
 def test_best_and_last_resume_and_unowned_backups(tmp_path):
     first = _save_managed_checkpoint(tmp_path, 1000, 0.8, 1000, None, best=True, last=False)
     second = _save_managed_checkpoint(tmp_path, 2000, 0.8, 1000, first.name, best=False, last=True)

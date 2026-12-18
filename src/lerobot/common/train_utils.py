@@ -157,6 +157,8 @@ def update_last_checkpoint(checkpoint_dir: Path) -> None:
 _BEST_CHECKPOINT_STATE = "best_checkpoint.json"
 _PENDING_CHECKPOINT_MARKER = ".lerobot_pending_checkpoint"
 _PENDING_CHECKPOINT_DIR = ".best-last.pending"
+# 重复保存同一步时追加版本号，例如 002000-1。恢复、清理和 Hub 下载共用此命名规则。
+_CHECKPOINT_DIR_PATTERN = re.compile(r"\d{6,}(?:-[1-9]\d*)?")
 
 
 def _replace_checkpoint_link(checkpoint_dir: Path, name: str) -> None:
@@ -171,6 +173,57 @@ def _replace_checkpoint_link(checkpoint_dir: Path, name: str) -> None:
         raise FileExistsError(f"Temporary checkpoint link already exists: {temporary_link}")
     temporary_link.symlink_to(checkpoint_dir.name, target_is_directory=True)
     os.replace(temporary_link, link)
+
+
+def _numbered_checkpoint_dir(alias: Path) -> Path:
+    """从受管检查点的状态中读取原始编号，只允许同级目录名。"""
+    state = load_json(alias / TRAINING_STATE_DIR / _BEST_CHECKPOINT_STATE)
+    name = state.get("checkpoint_dir") if isinstance(state, dict) else None
+    if not isinstance(name, str) or not _CHECKPOINT_DIR_PATTERN.fullmatch(name):
+        raise ValueError(f"Invalid checkpoint directory in state: {alias}")
+    return alias.parent / name
+
+
+def set_checkpoint_layout(output_dir: Path, *, compact: bool) -> None:
+    """主进程在训练结束时收起步数目录，续训前按原始编号恢复，保持 Hub 元数据不变。"""
+    root = output_dir / CHECKPOINTS_DIR
+    best, last = root / BEST_CHECKPOINT_LINK, root / LAST_CHECKPOINT_LINK
+    # last 可能已经指向 best（已收起或上次重命名失败），此时只需处理 best。
+    follows_best = last.is_symlink() and last.readlink() == Path(best.name)
+    shared = best.is_symlink() and last.is_symlink() and best.readlink() == last.readlink()
+    aliases = (best,) if follows_best or shared else (best, last)
+    for alias in aliases:
+        if not alias.is_dir() or alias.is_symlink() != compact:
+            continue
+        numbered = _numbered_checkpoint_dir(alias)
+        if compact:
+            if alias.readlink() != Path(numbered.name) or numbered.is_symlink():
+                raise ValueError(f"Checkpoint link does not match state: {alias}")
+            if shared:
+                _replace_checkpoint_link(best, last.name)
+            alias.unlink()
+            try:
+                numbered.rename(alias)
+            except OSError:
+                _replace_checkpoint_link(numbered, alias.name)
+                raise
+        else:
+            if numbered.exists() or numbered.is_symlink():
+                raise FileExistsError(f"Checkpoint already exists: {numbered}")
+            alias.rename(numbered)
+            try:
+                _replace_checkpoint_link(numbered, alias.name)
+            except OSError:
+                numbered.rename(alias)
+                raise
+    # 还原两个直接指向编号的链接，后续更新 best 时 last 仍保留原来的快照。
+    if not compact and follows_best and best.is_symlink():
+        # 只允许同级编号目录。不能用 resolve() 的结果决定在哪个目录写入 last。
+        target = best.readlink()
+        numbered = root / target
+        if not _CHECKPOINT_DIR_PATTERN.fullmatch(str(target)) or numbered.is_symlink():
+            raise ValueError(f"Invalid best checkpoint link: {best}")
+        _replace_checkpoint_link(numbered, last.name)
 
 
 def prepare_best_and_last_checkpoint(checkpoint_dir: Path, *, is_main: bool = True) -> Path:
@@ -215,7 +268,7 @@ def load_best_checkpoint_state(
         or not math.isfinite(loss)
         or not isinstance(step, int)
         or not isinstance(best_dir, str)
-        or not re.fullmatch(r"\d{6,}(?:-[1-9]\d*)?", best_dir)
+        or not _CHECKPOINT_DIR_PATTERN.fullmatch(best_dir)
     ):
         raise ValueError(f"Invalid best checkpoint state: {state_file}")
     target = checkpoints_dir / best_dir
@@ -281,7 +334,7 @@ def commit_best_and_last_checkpoint(
         if (
             candidate.is_dir()
             and not candidate.is_symlink()
-            and re.fullmatch(r"\d{6,}(?:-[1-9]\d*)?", candidate.name)
+            and _CHECKPOINT_DIR_PATTERN.fullmatch(candidate.name)
             and candidate.resolve() not in referenced
             and state_file.is_file()
         ):
@@ -843,7 +896,7 @@ def resolve_resume_checkpoint(repo_id: str, output_dir: Path) -> Path:
         best_dir = state.get("best_dir")
         if best_dir is not None:
             # 远端状态参与路径构造，必须先验证名称，再下载历史最佳检查点。
-            if not isinstance(best_dir, str) or not re.fullmatch(r"\d{6,}(?:-[1-9]\d*)?", best_dir):
+            if not isinstance(best_dir, str) or not _CHECKPOINT_DIR_PATTERN.fullmatch(best_dir):
                 raise ValueError(f"Invalid best checkpoint state: {state_file}")
             best_path = output_dir / CHECKPOINTS_DIR / best_dir
             if best_path != checkpoint_dir:

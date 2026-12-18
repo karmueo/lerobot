@@ -456,7 +456,9 @@ uv run --no-sync trackio show \
 记录新训或微调时终端显示的 `--output_dir`，下文用 `<训练输出目录>` 表示。[保存逻辑](../../src/lerobot/common/train_utils.py)
 
 - `checkpoints/best` 指向留出损失最低的检查点，首次成功验证后才会出现。
-- `checkpoints/last` 指向最新定期或最终检查点。两个链接可能指向同一步。
+- `checkpoints/last` 指向最新定期或最终检查点。
+
+启用 `keep_best_and_last: true` 时，训练期间 `best` 和 `last` 是指向步数目录的软链接，手动删除步数目录会使链接失效。正常结束后，训练器将对应目录重命名为 `best` 和 `last`。若两者是同一步，`last` 链接到 `best`，只保存一份权重。续训时会自动恢复步数目录。
 - 每个检查点内的 `pretrained_model/` 为当前权重，`pretrained_model_ema/` 为平滑权重。保留同目录的 `split_manifest.json` 和 `evaluation_protocol.json`。
 
 <a id="sec-4"></a>

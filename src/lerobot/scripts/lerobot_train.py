@@ -70,6 +70,7 @@ from lerobot.common.train_utils import (
     resume_after_prepare,
     resume_before_prepare,
     save_checkpoint,
+    set_checkpoint_layout,
     should_save_checkpoint,
     update_last_checkpoint,
 )
@@ -723,7 +724,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             )
             validate_eval_protocol(cfg.checkpoint_path, eval_protocol, allow_legacy=allow_legacy)
             best_path = cfg.output_dir / CHECKPOINTS_DIR / BEST_CHECKPOINT_LINK
-            if cfg.keep_best_and_last and best_path.is_symlink():
+            if cfg.keep_best_and_last and best_path.is_dir():
                 validate_eval_protocol(best_path, eval_protocol, allow_legacy=allow_legacy)
         if is_main_process():
             # 训练输出记录实际索引；数据集目录与其元数据保持只读。
@@ -919,6 +920,11 @@ def train(cfg: TrainPipelineConfig) -> None:
     if cfg.keep_best_and_last and cfg.resume:
         if cfg.checkpoint_path is None:
             raise ValueError("Resuming requires a checkpoint path.")
+        # 所有进程读完模型和优化器后，再恢复训练期间的步数目录和链接。
+        accelerator.wait_for_everyone()
+        if is_main_process():
+            set_checkpoint_layout(cfg.output_dir, compact=False)
+        accelerator.wait_for_everyone()
         best_loss, best_step, best_dir = load_best_checkpoint_state(cfg.output_dir, cfg.checkpoint_path)
         if is_main_process():
             restore_best_checkpoint_link(cfg.output_dir, best_dir)
@@ -1252,6 +1258,10 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     if trackio_logger:
         trackio_logger.finish()
+
+    # 上传和日志写入完成后，最终输出只展示 best 和 last。
+    if cfg.keep_best_and_last and is_main_process():
+        set_checkpoint_layout(cfg.output_dir, compact=True)
 
     # Properly clean up the distributed process group
     accelerator.wait_for_everyone()
