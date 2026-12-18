@@ -163,8 +163,8 @@ sbatch*.sh
 .dev/
 
 # Data folders
-data/
-outputs/
+data
+outputs
 
 # Translations
 *.mo
