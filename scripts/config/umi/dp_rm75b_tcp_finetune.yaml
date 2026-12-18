@@ -1,47 +1,132 @@
-# 由 train_dp_handumi_tcp.sh --config_path 启动，按机器编号选卡。
+# 使用 scripts/train_dp_handumi_tcp.sh --config_path 启动。微调前请核对 policy.path 和数据集路径。
+# 按机器 PCI 总线顺序选择 GPU，每张卡启动一个进程，覆盖外部 CUDA_VISIBLE_DEVICES。
+# 可选值：不重复的非负整数列表，如 [0]、[0, 1]，不能为空。默认 null，沿用可见设备并启动两个进程。
 gpu_ids: [0, 1]
+
+# 指定 TCP 数据集、验证回合划分和训练图像增强。更换数据时同步修改 root 和 repo_id。
+# 可选值：数据集配置映射。必填，无默认数据集。
 dataset:
-  # 更换数据时同步修改两项，划分参数应与 meta/handumi_tcp.json 一致。
+  # 指定本地 LeRobot 数据集目录。启动脚本从仓库根目录解析相对路径。
+  # 可选值：绝对路径、相对路径或 null。默认 null，按 repo_id 查找本地缓存或从 Hub 下载。
   root: data/handumi_data/all/tcp/lerobot_umi_teleop_record_20261210111549
+  # 标识微调数据集，用于记录数据来源和核对离线评估的回合清单。
+  # 可选值：非空字符串，如 handumi/<目录名> 或组织名/数据集名。必填，无默认值。
   repo_id: handumi/lerobot_umi_teleop_record_20261210111549
+  # 按任务留出完整回合，数量向上取整。比例、策略和种子应与 meta/handumi_tcp.json 一致。
+  # 可选值：[0, 1) 内的浮点数。默认 0，关闭留出验证。启用验证时须大于 0 且至少保留一个训练回合。
   eval_split: 0.1
+  # 选择各任务中用于验证的回合。
+  # 可选值：tail（末尾回合）或 random（随机抽取）。默认 tail。
   eval_split_strategy: random
+  # 固定随机划分的回合编号，仅在 eval_split_strategy 为 random 时生效。
+  # 可选值：整数。默认 1000，独立于训练随机种子。
   eval_split_seed: 1000
-  # 确定性缩放在加载时完成，只有训练批次在 GPU 上做颜色增强。
+
+  # 配置训练批次的随机图像增强。确定性缩放在数据加载时完成，验证集不做随机增强。
+  # 可选值：图像增强配置映射。默认关闭增强。
   image_transforms:
+    # 控制是否对训练图像应用随机增强。
+    # 可选值：true 或 false。默认 false。
     enable: true
+    # 选择执行图像增强的设备。
+    # 可选值：dataloader（默认，在 CPU 上逐样本处理）或 gpu（在 GPU 上按批次处理，要求策略使用 GPU）。
     backend: gpu
+    # 限制每个样本随机选取的增强项数。同一样本的历史帧共享增强参数。
+    # 可选值：非负整数。默认 3，实际数量不超过有效增强项数，设为 0 时不应用增强。
     max_num_transforms: 1
+    # 定义候选增强项。本配置只做颜色增强，保持图像与 TCP 位姿的几何对应关系。
+    # 可选值：名称到增强配置的映射。默认包含亮度、对比度、饱和度、色相、锐度和仿射变换。
     tfs:
+      # 将多种颜色调整组合为一个可抽取的增强项。color 是自定义名称。
+      # 可选值：名称可自定，值为增强配置映射。默认集合中没有名为 color 的项。
       color:
+        # 设置无放回抽样时的相对权重。正权重会自动归一化。
+        # 可选值：浮点数。默认 1.0，非正数禁用此项。
         weight: 1.0
+        # 指定增强算子。ColorJitter 随机调整颜色属性。
+        # 可选值：默认 Identity。支持 ColorJitter、RandomAffine、SharpnessJitter 等内置算子、JPEGCompression 和兼容的 torchvision.transforms.v2 变换。
         type: ColorJitter
+        # 向所选增强算子传递构造参数。倍率 1 表示保持原值。
+        # 可选值：参数名到取值的映射，默认 {}。以下三个参数传入非负数 x 时，倍率范围为 [max(0, 1-x), 1+x]。
         kwargs:
+          # 设置亮度的随机缩放倍率。
+          # 可选值：[下限, 上限]（0 ≤ 下限 ≤ 上限）、单个非负数或 null。默认 null，不调整亮度。
           brightness: [0.8, 1.2]
+          # 设置对比度的随机缩放倍率。
+          # 可选值：[下限, 上限]（0 ≤ 下限 ≤ 上限）、单个非负数或 null。默认 null，不调整对比度。
           contrast: [0.8, 1.2]
+          # 设置饱和度的随机缩放倍率。
+          # 可选值：[下限, 上限]（0 ≤ 下限 ≤ 上限）、单个非负数或 null。默认 null，不调整饱和度。
           saturation: [0.9, 1.1]
+
+# 加载已有扩散策略，继承网络结构、观测帧数、缩放和动作窗口。下列参数覆盖检查点设置。
+# 可选值：策略配置映射。框架默认 null，微调时须指定 path。
 policy:
-  # 替换为新训保存的模型目录。继承网络、双帧历史、缩放和动作窗口配置。
+  # 加载预训练策略和处理器。启动前将 <时间戳> 替换为实际值。本例使用最佳检查点的 EMA 权重。
+  # 可选值：本地模型目录（pretrained_model_ema 或 pretrained_model）或兼容的 Hub 模型 ID。默认未设置，微调必填，与 type 互斥。
   path: outputs/train/dp_rm75b_tcp_<时间戳>/checkpoints/best/pretrained_model_ema
+  # 设置策略预设 Adam 优化器的学习率。本次微调使用 1.0e-5。
+  # 可选值：非负浮点数。省略时继承检查点，扩散策略默认 1.0e-4。
   optimizer_lr: 1.0e-5
+  # 选择策略运行设备。使用 gpu_ids 时保持 cuda，由启动器分配各进程使用的 GPU。
+  # 可选值：null（自动选择）、cuda、cuda:N、cpu、mps 或 xpu。省略时继承检查点，扩散策略默认 null。
   device: cuda
+  # 训练结束后是否上传策略到 Hugging Face Hub。开启时须设置 policy.repo_id。
+  # 可选值：true 或 false。省略时继承检查点，扩散策略默认 true。
   push_to_hub: false
+
+# 控制模型初始化和训练数据采样的随机性。
+# 可选值：整数或 null（不固定）。默认 1000。
 seed: 1000
-# 每卡 128，双卡有效批量为 256。
+# 每个训练进程每批读取的样本数。默认梯度累积步数为 1，当前双卡每次更新共 256 个样本。
+# 可选值：正整数。默认 8，显存不足时可调小。
 batch_size: 128
+# 每个训练进程用于加载数据的工作进程数。
+# 可选值：非负整数。默认 4，设为 0 时在训练进程中同步读取。
 num_workers: 4
+# 每隔多少步计算一次留出回合的验证损失。开启时要求 dataset.eval_split 大于 0。
+# 可选值：非负整数。默认 0，关闭定期验证。
 eval_steps: 500
+# 固定验证时的扩散噪声，便于比较不同检查点。各数据并行进程按进程编号偏移种子。
+# 可选值：0 到 2^32 - 1 的整数或 null。默认 null，不固定验证噪声。
 eval_seed: 1000
+
+# 维护策略权重的指数移动平均（EMA），用于验证和保存平滑权重。
+# 可选值：EMA 配置映射或 null。默认 null，关闭 EMA。本例启用了 eval_use_ema，须保留此配置。
 ema:
+  # 选择 EMA 衰减系数的更新方式。
+  # 可选值：warmup（逐渐增大衰减系数）、constant（固定衰减系数）或 power（幂律调度）。启用 EMA 时默认 warmup。
   type: warmup
+# 控制是否用 EMA 权重的验证损失选择最佳检查点。关闭时使用当前策略的验证损失。
+# 可选值：true 或 false。默认 false，设为 true 时须启用 ema。
 eval_use_ema: true
+
+# 设置定期保存检查点的步数间隔。开启保存时，最后一步也会保存。
+# 可选值：整数。默认 20000，非正数关闭定期保存。
 save_freq: 2000
+# 设置记录训练损失、学习率等指标的步数间隔。
+# 可选值：整数。默认 200，非正数关闭定期记录。
 log_freq: 200
+# 设置仿真环境中评估奖励和成功率的步数间隔，与留出回合的验证间隔 eval_steps 独立。
+# 可选值：非负整数。默认 20000，设为 0 关闭仿真评估。
 env_eval_freq: 0
+# 只保留验证损失最低的 best 和最近定期或最终保存的 last。
+# 可选值：true 或 false。默认 false，开启时要求 save_checkpoint 为 true 且 eval_steps 大于 0。
 keep_best_and_last: true
+
+# 配置 Trackio 实验记录和曲线展示。
+# 可选值：Trackio 配置映射。默认关闭记录，项目名为 lerobot。
 trackio:
+  # 控制是否将训练和验证指标写入 Trackio。
+  # 可选值：true 或 false。默认 false。
   enable: true
-# 仅加载策略和处理器，从第 0 步开始新的优化过程。
+
+# 控制是否恢复训练步数和优化器状态。微调只加载策略和处理器，从第 0 步开始。
+# 可选值：true 或 false。默认 false。续训时使用检查点的 train_config.json 并移除 policy.path。
 resume: false
+# 设置输出目录 outputs/train/<任务名>_<时间戳> 和 Trackio 运行名称的前缀。
+# 可选值：字符串或 null。默认 null，此时启动器用 dp_handumi_tcp_yaml 命名目录，训练器用 diffusion 命名任务。
 job_name: dp_rm75b_tcp_finetune
+# 设置训练总步数，按优化器更新次数计。
+# 可选值：正整数。默认 100000。
 steps: 5000
